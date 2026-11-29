@@ -1,0 +1,23 @@
+[package]
+name = "iphone-link-desktop-linux"
+version = "5.0.2"
+edition = "2021"
+description = "Native GNOME client for mirroring and controlling an iPhone over USB"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "iphone-link"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "2"
+dirs = "6"
+gtk4 = { version = "0.11", features = ["v4_8"] }
+libadwaita = { version = "0.9", features = ["v1_6"] }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "display_stream", "mobile_image_mounter", "cryptexd", "amfi"] }
+plist = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "process"] }
+uuid = { version = "1", features = ["v4"] }
