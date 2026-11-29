@@ -1,6 +1,7 @@
 mod app;
 mod backend;
 mod ddi;
+mod wifi;
 
 use std::rc::Rc;
 

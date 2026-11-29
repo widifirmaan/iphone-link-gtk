@@ -27,6 +27,7 @@ use idevice::{IdeviceService, RsdService};
 use tokio::sync::mpsc;
 
 use crate::ddi::{self, Kind};
+use crate::wifi;
 
 pub const APP_LABEL: &str = "iphone-link";
 const DISPLAY_SERVICE: &str = "com.apple.coredevice.displayservice";
@@ -61,6 +62,7 @@ pub enum Command {
     Select(String),
     StartMirror(String),
     StopMirror,
+    SetupWifi(String),
     Touch { phase: TouchPhase, x: f64, y: f64 },
     Key { usage: u16, down: bool },
     Button(String),
@@ -75,6 +77,7 @@ pub enum Event {
     Progress(f64, String),
     Ready,
     Error(String),
+    Toast(String),
     Stopped,
 }
 
@@ -126,6 +129,23 @@ impl Backend {
                     Command::StopMirror => {
                         if let Some(old) = mirror.take() {
                             old.stop();
+                        }
+                    }
+                    Command::SetupWifi(udid) => {
+                        let _ = events
+                            .send(Event::Toast(
+                                "Setting up Wi-Fi. Keep the iPhone unlocked and connected by USB."
+                                    .into(),
+                            ))
+                            .await;
+                        match wifi::setup(&udid).await {
+                            Ok(message) => {
+                                let _ = events.send(Event::Toast(message)).await;
+                                refresh(&events).await;
+                            }
+                            Err(error) => {
+                                let _ = events.send(Event::Error(error)).await;
+                            }
                         }
                     }
                     other => {
@@ -304,9 +324,16 @@ async fn provider_for(udid: &str) -> Result<UsbmuxdProvider, String> {
     Ok(device.to_provider(addr, APP_LABEL))
 }
 
+async fn device_for(udid: &str) -> Result<idevice::usbmuxd::UsbmuxdDevice, String> {
+    let mut mux = mux().await?;
+    mux.get_device(udid)
+        .await
+        .map_err(|e| format!("device {udid} not found: {e:?}"))
+}
+
 async fn read_device(udid: &str) -> Result<DeviceInfo, String> {
-    let provider = provider_for(udid).await?;
-    read_info(&provider, udid, "USB").await
+    let device = device_for(udid).await?;
+    read_device_with(&device).await
 }
 
 async fn read_device_with(device: &idevice::usbmuxd::UsbmuxdDevice) -> Result<DeviceInfo, String> {
@@ -536,6 +563,7 @@ async fn connect_hid(
 struct Session {
     adapter: AdapterHandle,
     rsd: RsdHandshake,
+    _wifi_control: Option<wifi::Control>,
 }
 
 async fn open_session(
@@ -543,15 +571,30 @@ async fn open_session(
     version: &str,
     events: &async_channel::Sender<Event>,
 ) -> Result<Session, String> {
+    let device = device_for(udid).await?;
     let provider = provider_for(udid).await?;
-    let proxy = idevice::core_device_proxy::CoreDeviceProxy::connect(&provider)
-        .await
-        .map_err(|e| format!("CoreDeviceProxy: {e:?}. iOS 17.4 or newer is required."))?;
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("software tunnel: {e:?}"))?
-        .to_async_handle();
+    let (mut adapter, rsd_port, wifi_control) = match device.connection_type {
+        Connection::Network(ip) => {
+            let _ = events
+                .send(Event::Status(
+                    "Connecting to the iPhone over Wi-Fi...".into(),
+                ))
+                .await;
+            let tunnel = wifi::connect(udid, ip).await?;
+            (tunnel.adapter, tunnel.rsd_port, Some(tunnel.control))
+        }
+        _ => {
+            let proxy = idevice::core_device_proxy::CoreDeviceProxy::connect(&provider)
+                .await
+                .map_err(|e| format!("CoreDeviceProxy: {e:?}. iOS 17.4 or newer is required."))?;
+            let rsd_port = proxy.tunnel_info().server_rsd_port;
+            let adapter = proxy
+                .create_software_tunnel()
+                .map_err(|e| format!("software tunnel: {e:?}"))?
+                .to_async_handle();
+            (adapter, rsd_port, None)
+        }
+    };
     let stream = adapter
         .connect(rsd_port)
         .await
@@ -599,7 +642,11 @@ async fn open_session(
         }
     }
 
-    Ok(Session { adapter, rsd })
+    Ok(Session {
+        adapter,
+        rsd,
+        _wifi_control: wifi_control,
+    })
 }
 
 async fn ensure_ddi(

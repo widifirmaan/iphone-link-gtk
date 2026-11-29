@@ -109,6 +109,9 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./iPhone-Link-x86_64.AppImage
    the desktop authentication agent to start the system service when it is
    inactive. No terminal command is needed.
 4. Select the device in the sidebar.
+5. To mirror without a cable, keep the USB cable connected and choose
+   **Set Up Wi-Fi** on the device page. When setup finishes, unplug the cable
+   and refresh; the iPhone appears as a Wi-Fi device.
 
 The first mirroring attempt needs network access to download a developer disk
 image. Images are cached in:
@@ -120,12 +123,19 @@ image. Images are cached in:
 The application also looks for an existing image under ~/.pymobiledevice3.
 Set IPHONE_LINK_DDI_BASE_URL to use a different download mirror.
 
+Wi-Fi pairing records are pymobiledevice3-compatible and are stored in
+`~/.local/share/iphone-link/pairing`. Existing records under
+`~/.pymobiledevice3` are also read. Set `IPHONE_LINK_PAIRING_DIR` to use another
+directory, or `IPHONE_LINK_RP_PORT` when the RemotePairing service is not on its
+default port 49152.
+
 ## How it works
 
 The Linux target uses the Rust idevice crate for the Apple protocols:
 
 1. usbmuxd exposes the USB device and its pairing record.
-2. CoreDeviceProxy creates a userspace TCP tunnel to the device.
+2. USB uses CoreDeviceProxy; Wi-Fi uses the saved RemotePairing record and a
+   TLS-PSK tunnel. Both feed the same userspace TCP adapter.
 3. The tunnel carries the Remote Service Discovery handshake.
 4. The developer disk image is mounted if it is not already installed.
 5. The display service negotiates an H.265 stream over RTP.
@@ -142,15 +152,17 @@ uses.
 
 ## Limitations
 
-- USB only. Wi-Fi connections are listed but mirroring is not implemented.
+- Wi-Fi requires a one-time USB setup. The app connects to the iPhone IP
+  reported by usbmuxd; it does not run its own mDNS discovery.
 - No audio playback. The audio stream is negotiated and discarded because the
   display service expects it to start before video.
 - No clipboard, file transfer, or app management.
 - No iOS 17 to 26 mirroring.
 - The AppImage is not self-contained. The host must provide GTK, libadwaita,
   GStreamer, the H.265 decoder, and usbmuxd.
-- The display path targets iOS 27 and later. It has not been verified against a
-  physical device in this build environment.
+- The display path targets iOS 27 and later. Wi-Fi setup and the TLS-PSK
+  tunnel have not been verified against a physical device in this build
+  environment.
 
 ## Repository layout
 
@@ -161,6 +173,7 @@ rust-v4/apps/iphone-link-linux/           Linux GTK4 application
 rust-v4/apps/iphone-link-linux/src/app.rs         GTK4 and libadwaita interface
 rust-v4/apps/iphone-link-linux/src/backend.rs     Apple protocols, display, input
 rust-v4/apps/iphone-link-linux/src/ddi.rs         Developer disk image cache
+rust-v4/apps/iphone-link-linux/src/wifi.rs        Wi-Fi pairing and TLS-PSK tunnel
 rust-v4/apps/iphone-link-linux/data/              Desktop entry and metadata
 rust-v4/crates/iphone-link-apple/         Windows Apple protocol implementation
 rust-v4/crates/iphone-link-video/         Windows D3D11 video pipeline

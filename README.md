@@ -101,14 +101,16 @@ Colok kabel, langsung tampil. Kini iPhone 11-14 di iOS 27 tersambung lebih cepat
 | **iPhone / iPad (`iOS 17-26`)** | **AirPlay H.264 (View & Audio Only)** | Tampilan layar HD + audio ke PC melalui Wi-Fi lokal (AirPlay Receiver); **tanpa kontrol mouse/keyboard PC** karena Apple membatasi CoreDevice DisplayService pada iOS 27+ |
 | **Windows 11 (64-bit)** | **Penuh** | Native `DWMSBT_TRANSIENTWINDOW` Frosted Acrylic + HEVC bawaan |
 | **Windows 10 (64-bit)** | **Penuh** | `Setup.exe` sudah membundel **HEVC Video Extension** & **Apple USB Driver** offline; pengguna **Portable ZIP** tanpa codec HEVC dapat memilih pasang HEVC gratis atau **AirPlay (H.264)** via Kartu Keputusan jujur |
-| **Linux / Ubuntu (64-bit)** | **GTK4 Native (Preview)** | Aplikasi native GTK4 + libadwaita tanpa WebView, Python, atau Electron. USB saja; mirroring & kontrol input memerlukan **iOS 27+**. Detail di [`rust-v4/apps/iphone-link-linux/README.md`](rust-v4/apps/iphone-link-linux/README.md) |
+| **Linux / Ubuntu (64-bit)** | **GTK4 Native (Preview)** | Aplikasi native GTK4 + libadwaita tanpa WebView, Python, atau Electron. Mirroring USB & Wi-Fi setelah pairing sekali lewat USB; kontrol input memerlukan **iOS 27+**. Detail di [`rust-v4/apps/iphone-link-linux/README.md`](rust-v4/apps/iphone-link-linux/README.md) |
 
 ### Linux / Ubuntu (GTK4 + AppImage)
 
 The Linux target is a native GTK4 and libadwaita application in
 `rust-v4/apps/iphone-link-linux`. It discovers devices over usbmuxd, shows
-device information, mirrors the display over USB, and sends pointer, keyboard,
-and hardware-button input back to the iPhone.
+device information, mirrors the display over USB or Wi-Fi, and sends pointer,
+keyboard, and hardware-button input back to the iPhone. Wi-Fi needs a one-time
+USB setup from the device page; pairing records are compatible with
+pymobiledevice3.
 
 Build requirements: GTK 4.8+, libadwaita 1.6+, GStreamer 1.0 with the H.265
 parser, `avdec_h265`, and `gtk4paintablesink`.
@@ -135,9 +137,11 @@ On startup the app checks whether usbmuxd is already running; if it is not, it
 asks the desktop authentication agent to start the system service automatically.
 
 Device information works on iOS 17.4 and later. Screen mirroring and input
-require iOS 27 or later because Apple exposes the USB display service only on
-the newer CoreDevice stack. The first mirroring attempt downloads a developer
-disk image into `~/.cache/iphone-link/ddi`.
+require iOS 27 or later because Apple exposes the display service only on the
+newer CoreDevice stack. The first mirroring attempt downloads a developer disk
+image into `~/.cache/iphone-link/ddi`. For Wi-Fi, the app uses the iPhone IP
+reported by usbmuxd and the default RemotePairing port 49152; it does not run
+its own mDNS discovery.
 
 ---
 

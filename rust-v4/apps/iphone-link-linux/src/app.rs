@@ -13,6 +13,7 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use crate::backend::{Backend, Command, DeviceInfo, Event, TouchPhase};
+use crate::wifi;
 
 pub const APP_ID: &str = "io.github.kelvindaniyar.IphoneLink";
 
@@ -234,6 +235,11 @@ fn handle_event(state: &Rc<AppState>, event: Event) {
                 state.toast.add_toast(toast);
             }
         }
+        Event::Toast(ref message) => {
+            let toast = adw::Toast::new(message);
+            toast.set_timeout(6);
+            state.toast.add_toast(toast);
+        }
         Event::Status(ref message) => {
             if state.mirror.borrow().is_none() && state.current.borrow().is_none() {
                 state.empty.set_description(Some(message));
@@ -339,6 +345,34 @@ fn show_device(state: &Rc<AppState>, info: DeviceInfo) {
         add_value_row(&device_group, "System", &system);
     }
     add_value_row(&device_group, "Connection", &info.connection);
+
+    let wifi_row = adw::ActionRow::builder().title("Wi-Fi").build();
+    let wifi_button = gtk::Button::with_label(if wifi::has_record(&udid) {
+        "Set Up Again"
+    } else {
+        "Set Up"
+    });
+    wifi_button.add_css_class("flat");
+    wifi_button.set_valign(gtk::Align::Center);
+    if info.connection == "Wi-Fi" {
+        wifi_row.set_subtitle("Connected over Wi-Fi.");
+        wifi_button.set_sensitive(false);
+    } else if wifi::has_record(&udid) {
+        wifi_row.set_subtitle(
+            "Pairing is ready. Unplug the USB cable, then refresh to connect over Wi-Fi.",
+        );
+    } else {
+        wifi_row.set_subtitle("Pair once over USB to mirror without a cable.");
+    }
+    {
+        let backend = state.backend.clone();
+        let target = udid.clone();
+        wifi_button.connect_clicked(move |_| {
+            backend.send(Command::SetupWifi(target.clone()));
+        });
+    }
+    wifi_row.add_suffix(&wifi_button);
+    device_group.add(&wifi_row);
     let battery = match (info.battery, info.charging) {
         (Some(level), true) => format!("{level}% - charging"),
         (Some(level), false) => format!("{level}%"),
