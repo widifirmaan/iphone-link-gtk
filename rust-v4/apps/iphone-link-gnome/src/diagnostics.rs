@@ -234,6 +234,320 @@ pub fn check_usbmuxd_socket_available() -> bool {
     Path::new("/var/run/usbmuxd").exists()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDependencyItem {
+    pub id: &'static str,
+    pub title_en: &'static str,
+    pub title_id: &'static str,
+    pub detail_en: String,
+    pub detail_id: String,
+    pub required: bool,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDependencyReport {
+    pub items: Vec<HostDependencyItem>,
+    pub all_required_ok: bool,
+    pub all_ok: bool,
+    pub install_script: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxPkgManager {
+    Apt,
+    Dnf,
+    Pacman,
+    Zypper,
+}
+
+fn detect_pkg_manager() -> Option<LinuxPkgManager> {
+    if command_succeeds("which", &["apt-get"]) {
+        Some(LinuxPkgManager::Apt)
+    } else if command_succeeds("which", &["dnf"]) {
+        Some(LinuxPkgManager::Dnf)
+    } else if command_succeeds("which", &["pacman"]) {
+        Some(LinuxPkgManager::Pacman)
+    } else if command_succeeds("which", &["zypper"]) {
+        Some(LinuxPkgManager::Zypper)
+    } else {
+        None
+    }
+}
+
+pub fn build_dependency_install_script(
+    pkg_mgr: Option<LinuxPkgManager>,
+    need_usbmuxd_pkg: bool,
+    need_usbmuxd_start: bool,
+    need_codecs: bool,
+    need_bt_audio: bool,
+    need_avahi_pkg: bool,
+    need_avahi_start: bool,
+) -> Option<String> {
+    if !need_usbmuxd_pkg
+        && !need_usbmuxd_start
+        && !need_codecs
+        && !need_bt_audio
+        && !need_avahi_pkg
+        && !need_avahi_start
+    {
+        return None;
+    }
+
+    let mut steps = Vec::new();
+    let mut pkgs: Vec<&'static str> = Vec::new();
+    if let Some(mgr) = pkg_mgr {
+        match mgr {
+            LinuxPkgManager::Apt => {
+                if need_usbmuxd_pkg {
+                    pkgs.extend(["usbmuxd", "libimobiledevice-utils"]);
+                }
+                if need_codecs {
+                    pkgs.extend(["gstreamer1.0-libav", "gstreamer1.0-plugins-bad"]);
+                }
+                if need_bt_audio {
+                    pkgs.extend(["bluez", "pipewire-bin"]);
+                }
+                if need_avahi_pkg {
+                    pkgs.push("avahi-daemon");
+                }
+                if !pkgs.is_empty() {
+                    steps.push(format!(
+                        "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {}",
+                        pkgs.join(" ")
+                    ));
+                }
+            }
+            LinuxPkgManager::Dnf => {
+                if need_usbmuxd_pkg {
+                    pkgs.extend(["usbmuxd", "libimobiledevice-utils"]);
+                }
+                if need_codecs {
+                    pkgs.extend(["gstreamer1-plugin-libav", "gstreamer1-plugins-bad-free"]);
+                }
+                if need_bt_audio {
+                    pkgs.extend(["bluez", "pipewire-utils"]);
+                }
+                if need_avahi_pkg {
+                    pkgs.push("avahi");
+                }
+                if !pkgs.is_empty() {
+                    steps.push(format!("dnf install -y {}", pkgs.join(" ")));
+                }
+            }
+            LinuxPkgManager::Pacman => {
+                if need_usbmuxd_pkg {
+                    pkgs.extend(["usbmuxd", "libimobiledevice"]);
+                }
+                if need_codecs {
+                    pkgs.extend(["gst-libav", "gst-plugins-bad"]);
+                }
+                if need_bt_audio {
+                    pkgs.extend(["bluez-utils", "pipewire"]);
+                }
+                if need_avahi_pkg {
+                    pkgs.push("avahi");
+                }
+                if !pkgs.is_empty() {
+                    steps.push(format!("pacman -S --noconfirm --needed {}", pkgs.join(" ")));
+                }
+            }
+            LinuxPkgManager::Zypper => {
+                if need_usbmuxd_pkg {
+                    pkgs.extend(["usbmuxd", "libimobiledevice-tools"]);
+                }
+                if need_codecs {
+                    pkgs.extend(["gstreamer-plugins-libav", "gstreamer-plugins-bad"]);
+                }
+                if need_bt_audio {
+                    pkgs.extend(["bluez", "pipewire-tools"]);
+                }
+                if need_avahi_pkg {
+                    pkgs.push("avahi");
+                }
+                if !pkgs.is_empty() {
+                    steps.push(format!("zypper --non-interactive install {}", pkgs.join(" ")));
+                }
+            }
+        }
+    }
+
+    let mut svcs = Vec::new();
+    if need_usbmuxd_start || need_usbmuxd_pkg {
+        svcs.push("usbmuxd");
+    }
+    if need_avahi_start || need_avahi_pkg {
+        svcs.push("avahi-daemon");
+    }
+    if !svcs.is_empty() {
+        steps.push(format!("systemctl enable --now {}", svcs.join(" ")));
+    }
+    if steps.is_empty() {
+        None
+    } else {
+        Some(steps.join(" && "))
+    }
+}
+
+pub fn probe_host_dependencies() -> HostDependencyReport {
+    let usbmux_socket_ok = check_usbmuxd_socket_available();
+    let usbmux_bin_ok = Path::new("/usr/sbin/usbmuxd").exists()
+        || Path::new("/usr/bin/usbmuxd").exists()
+        || command_succeeds("which", &["usbmuxd"]);
+
+    let codec = linux_decoder::probe_codec_support();
+    let codecs_ok = codec.h264_ready && codec.hevc_ready;
+
+    let bt_ok = command_succeeds("bluetoothctl", &["--version"])
+        || command_succeeds("gdbus", &["--version"]);
+    let pw_loopback_ok = command_succeeds("pw-loopback", &["--version"]);
+    let bt_audio_ok = bt_ok && (pw_loopback_ok || codec.gst_initialized);
+
+    let avahi_active = command_succeeds("systemctl", &["is-active", "--quiet", "avahi-daemon"]);
+    let avahi_installed = Path::new("/usr/sbin/avahi-daemon").exists()
+        || command_succeeds("which", &["avahi-daemon"]);
+
+    let items = vec![
+        HostDependencyItem {
+            id: "usbmuxd",
+            title_en: "usbmuxd USB Service (Required)",
+            title_id: "Layanan USB usbmuxd (Wajib)",
+            detail_en: if usbmux_socket_ok {
+                "Active (/var/run/usbmuxd)".to_string()
+            } else if usbmux_bin_ok {
+                "Installed, but service is not active".to_string()
+            } else {
+                "Missing usbmuxd package and active service".to_string()
+            },
+            detail_id: if usbmux_socket_ok {
+                "Aktif (/var/run/usbmuxd)".to_string()
+            } else if usbmux_bin_ok {
+                "Sudah terpasang, layanan belum aktif".to_string()
+            } else {
+                "Paket dan layanan usbmuxd belum terpasang".to_string()
+            },
+            required: true,
+            ok: usbmux_socket_ok,
+        },
+        HostDependencyItem {
+            id: "codecs",
+            title_en: "GStreamer H.264 & HEVC Decoders (Required)",
+            title_id: "Dekoder Video GStreamer H.264 & HEVC (Wajib)",
+            detail_en: if codecs_ok {
+                format!(
+                    "{} / {}",
+                    codec.h264_decoder.as_deref().unwrap_or("h264"),
+                    codec.hevc_decoder.as_deref().unwrap_or("hevc")
+                )
+            } else {
+                "Missing GStreamer H.264/HEVC plugins (gstreamer1.0-libav / plugins-bad)".to_string()
+            },
+            detail_id: if codecs_ok {
+                format!(
+                    "{} / {}",
+                    codec.h264_decoder.as_deref().unwrap_or("h264"),
+                    codec.hevc_decoder.as_deref().unwrap_or("hevc")
+                )
+            } else {
+                "Plugin GStreamer H.264/HEVC belum lengkap".to_string()
+            },
+            required: true,
+            ok: codecs_ok,
+        },
+        HostDependencyItem {
+            id: "audio_bt",
+            title_en: "Bluetooth & PipeWire Audio (Recommended)",
+            title_id: "Audio Bluetooth & PipeWire (Disarankan)",
+            detail_en: if bt_audio_ok {
+                if pw_loopback_ok {
+                    "bluez + pw-loopback ready".to_string()
+                } else {
+                    "bluez + GStreamer fallback ready".to_string()
+                }
+            } else {
+                "Install bluez & pipewire-bin for auto BT PC audio".to_string()
+            },
+            detail_id: if bt_audio_ok {
+                if pw_loopback_ok {
+                    "bluez + pw-loopback siap".to_string()
+                } else {
+                    "bluez + fallback GStreamer siap".to_string()
+                }
+            } else {
+                "Pasang bluez & pipewire-bin untuk audio Bluetooth otomatis".to_string()
+            },
+            required: false,
+            ok: bt_audio_ok,
+        },
+        HostDependencyItem {
+            id: "avahi",
+            title_en: "Avahi mDNS Discovery (Recommended)",
+            title_id: "Layanan mDNS Avahi (Disarankan)",
+            detail_en: if avahi_active {
+                "Active (fast Wi-Fi discovery)".to_string()
+            } else if avahi_installed {
+                "Installed, daemon stopped (uses built-in mDNS fallback)".to_string()
+            } else {
+                "Not installed (uses built-in mDNS fallback)".to_string()
+            },
+            detail_id: if avahi_active {
+                "Aktif (deteksi Wi-Fi cepat)".to_string()
+            } else if avahi_installed {
+                "Terpasang, daemon mati (memakai fallback mDNS bawaan)".to_string()
+            } else {
+                "Belum terpasang (memakai fallback mDNS bawaan)".to_string()
+            },
+            required: false,
+            ok: avahi_active,
+        },
+    ];
+
+    let all_required_ok = items.iter().filter(|i| i.required).all(|i| i.ok);
+    let all_ok = items.iter().all(|i| i.ok);
+    let install_script = build_dependency_install_script(
+        detect_pkg_manager(),
+        !usbmux_bin_ok && !usbmux_socket_ok,
+        !usbmux_socket_ok,
+        !codecs_ok,
+        !bt_audio_ok,
+        !avahi_installed && !avahi_active,
+        !avahi_active,
+    );
+
+    HostDependencyReport {
+        items,
+        all_required_ok,
+        all_ok,
+        install_script,
+    }
+}
+
+pub fn install_missing_dependencies_with_pkexec(script: &str) -> Result<String, String> {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return Ok("All dependencies already configured.".to_string());
+    }
+    if !command_succeeds("which", &["pkexec"]) {
+        return Err(format!("pkexec unavailable. Run manually:\nsudo sh -c '{trimmed}'"));
+    }
+    let output = Command::new("pkexec")
+        .args(["sh", "-c", trimmed])
+        .output()
+        .map_err(|e| format!("Failed launching installer: {e}"))?;
+    if output.status.success() {
+        Ok("Dependencies installed and services enabled.".to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        if detail.is_empty() {
+            Err("Dependency installation cancelled or failed.".to_string())
+        } else {
+            Err(detail)
+        }
+    }
+}
+
 fn command_succeeds(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)

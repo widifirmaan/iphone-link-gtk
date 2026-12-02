@@ -406,7 +406,15 @@ fn build_ui(app: &adw::Application) {
     content_header.pack_end(&pathbar_box);
 
     // Hardware stage actions placed cleanly in bottom icon bar & More popover
-    let restart_mirror_btn = gtk::Button::with_label("Restart");
+    let build_menu_action_btn = |title: &str| -> (gtk::Button, gtk::Label) {
+        let lbl = gtk::Label::new(Some(title));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        let btn = gtk::Button::builder().child(&lbl).build();
+        btn.add_css_class("flat");
+        (btn, lbl)
+    };
+    let (restart_mirror_btn, restart_mirror_lbl) = build_menu_action_btn("Restart");
     restart_mirror_btn.set_tooltip_text(Some("Restart mirroring session"));
     restart_mirror_btn.set_sensitive(false);
 
@@ -614,26 +622,33 @@ fn build_ui(app: &adw::Application) {
     quick_nav_box.set_halign(gtk::Align::Center);
     quick_nav_box.set_visible(false);
 
-    // Secondary hardware & stage actions popover in content header
-    let more_stage_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    more_stage_box.set_margin_start(8);
-    more_stage_box.set_margin_end(8);
-    more_stage_box.set_margin_top(8);
-    more_stage_box.set_margin_bottom(8);
-    more_stage_box.append(&restart_mirror_btn);
-
-    let more_hw_grid = gtk::FlowBox::new();
-    more_hw_grid.set_selection_mode(gtk::SelectionMode::None);
-    more_hw_grid.set_homogeneous(true);
-    more_hw_grid.set_max_children_per_line(3);
-    more_hw_grid.set_min_children_per_line(3);
-    more_hw_grid.set_row_spacing(6);
-    more_hw_grid.set_column_spacing(6);
+    // Secondary hardware & stage actions inside the unified 3-dot menu (flat rows matching Preferences..About)
+    let stealth_menu_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    stealth_menu_row.set_margin_start(12);
+    stealth_menu_row.set_margin_end(8);
+    stealth_menu_row.set_margin_top(4);
+    stealth_menu_row.set_margin_bottom(4);
+    let stealth_quick_lbl = gtk::Label::new(Some("Stealth Dim"));
+    stealth_quick_lbl.set_xalign(0.0);
+    stealth_quick_lbl.set_hexpand(true);
+    let stealth_quick_switch = gtk::Switch::new();
+    stealth_quick_switch.set_valign(gtk::Align::Center);
+    stealth_quick_switch.set_sensitive(false);
+    let stealth_lbl_click = gtk::GestureClick::new();
+    stealth_lbl_click.connect_released({
+        let sw = stealth_quick_switch.clone();
+        move |_, _, _, _| {
+            if sw.is_sensitive() {
+                sw.set_active(!sw.is_active());
+            }
+        }
+    });
+    stealth_quick_lbl.add_controller(stealth_lbl_click);
+    stealth_menu_row.append(&stealth_quick_lbl);
+    stealth_menu_row.append(&stealth_quick_switch);
 
     let mut hardware_buttons = Vec::new();
-    let stealth_quick_btn = gtk::ToggleButton::with_label("Stealth Dim");
-    stealth_quick_btn.set_sensitive(false);
-    let mut hid_btn_by_action: Vec<(&'static str, gtk::Button)> = Vec::new();
+    let mut hid_btn_by_action: Vec<(&'static str, gtk::Button, Option<gtk::Label>)> = Vec::new();
     for (label, icon_opt, action) in [
         ("Back", Some("go-previous-symbolic"), "back"),
         ("Home", Some("go-home-symbolic"), "home"),
@@ -643,20 +658,18 @@ fn build_ui(app: &adw::Application) {
         ("Wake", None, "wake"),
         ("Vol -", Some("audio-volume-low-symbolic"), "volume-down"),
         ("Vol +", Some("audio-volume-high-symbolic"), "volume-up"),
-        ("iOS Mute", None, "mute"),
-        ("Bright -", None, "brightness-down"),
-        ("Bright +", None, "brightness-up"),
+        ("Brightness -", None, "brightness-down"),
+        ("Brightness +", None, "brightness-up"),
         ("Keyboard", None, "keyboard-toggle"),
     ] {
-        let btn = if let Some(icon) = icon_opt {
+        let (btn, lbl_opt) = if let Some(icon) = icon_opt {
             let b = gtk::Button::from_icon_name(icon);
             b.add_css_class("gnome51-stage-icon");
             b.set_tooltip_text(Some(label));
-            b
+            (b, None)
         } else {
-            let b = gtk::Button::with_label(label);
-            b.add_css_class("gnome51-hw-pill");
-            b
+            let (b, lbl) = build_menu_action_btn(label);
+            (b, Some(lbl))
         };
         btn.set_sensitive(false);
         let status = status_message.clone();
@@ -710,7 +723,7 @@ fn build_ui(app: &adw::Application) {
                     wake_bg_ui_pumps();
                 });
         });
-        hid_btn_by_action.push((action, btn.clone()));
+        hid_btn_by_action.push((action, btn.clone(), lbl_opt));
         hardware_buttons.push(btn);
     }
 
@@ -718,10 +731,23 @@ fn build_ui(app: &adw::Application) {
     let find_hid = |name: &str| -> gtk::Button {
         hid_btn_by_action
             .iter()
-            .find(|(a, _)| *a == name)
-            .map(|(_, b)| b.clone())
+            .find(|(a, _, _)| *a == name)
+            .map(|(_, b, _)| b.clone())
             .expect("registered hid button")
     };
+    let find_hid_label = |name: &str| -> gtk::Label {
+        hid_btn_by_action
+            .iter()
+            .find(|(a, _, _)| *a == name)
+            .and_then(|(_, _, l)| l.clone())
+            .expect("registered hid menu label")
+    };
+    let menu_notif_lbl = find_hid_label("notifications");
+    let menu_wake_lbl = find_hid_label("wake");
+    let menu_bright_down_lbl = find_hid_label("brightness-down");
+    let menu_bright_up_lbl = find_hid_label("brightness-up");
+    let menu_kbd_lbl = find_hid_label("keyboard-toggle");
+
     quick_nav_box.append(&fullscreen_btn);
     quick_nav_box.append(&rotate_cycle_btn);
     quick_nav_box.append(&landscape_btn);
@@ -733,30 +759,28 @@ fn build_ui(app: &adw::Application) {
     quick_nav_box.append(&find_hid("volume-up"));
     quick_nav_box.append(&quick_mute_btn);
 
-    for extra_action in ["notifications", "wake", "brightness-down", "brightness-up", "keyboard-toggle", "mute"] {
-        more_hw_grid.insert(&find_hid(extra_action), -1);
+    let more_controls_section = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    more_controls_section.append(&restart_mirror_btn);
+    for extra_action in [
+        "notifications",
+        "wake",
+        "brightness-down",
+        "brightness-up",
+        "keyboard-toggle",
+    ] {
+        more_controls_section.append(&find_hid(extra_action));
     }
-    more_stage_box.append(&more_hw_grid);
-    more_stage_box.append(&stealth_quick_btn);
-    let more_controls_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    more_controls_section.append(&more_stage_box);
+    more_controls_section.append(&stealth_menu_row);
     more_controls_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     more_controls_section.set_visible(false);
 
-    let build_menu_action_btn = |title: &str| -> (gtk::Button, gtk::Label) {
-        let lbl = gtk::Label::new(Some(title));
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        let btn = gtk::Button::builder().child(&lbl).build();
-        btn.add_css_class("flat");
-        (btn, lbl)
-    };
     let (menu_prefs_btn, menu_prefs_lbl) = build_menu_action_btn("Preferences");
     let (menu_shortcuts_btn, menu_shortcuts_lbl) = build_menu_action_btn("Keyboard Shortcuts");
     let (menu_about_btn, menu_about_lbl) = build_menu_action_btn("About iPhone Link");
     let (menu_quit_btn, menu_quit_lbl) = build_menu_action_btn("Quit");
 
     let unified_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    unified_menu_box.set_width_request(210);
     unified_menu_box.set_margin_start(6);
     unified_menu_box.set_margin_end(6);
     unified_menu_box.set_margin_top(6);
@@ -1335,9 +1359,15 @@ fn build_ui(app: &adw::Application) {
         let wifi_tools_row = wifi_tools_row.clone();
         let stop_mirror = stop_mirror.clone();
         let restart_mirror_btn = restart_mirror_btn.clone();
+        let restart_mirror_lbl = restart_mirror_lbl.clone();
+        let menu_notif_lbl = menu_notif_lbl.clone();
+        let menu_wake_lbl = menu_wake_lbl.clone();
+        let menu_bright_down_lbl = menu_bright_down_lbl.clone();
+        let menu_bright_up_lbl = menu_bright_up_lbl.clone();
+        let menu_kbd_lbl = menu_kbd_lbl.clone();
         let scan_wifi_btn = scan_wifi_btn.clone();
         let pair_wifi_btn = pair_wifi_btn.clone();
-        let stealth_quick_btn = stealth_quick_btn.clone();
+        let stealth_quick_lbl = stealth_quick_lbl.clone();
         let display_group = display_group.clone();
         let profile_row = profile_row.clone();
         let crop_row = crop_row.clone();
@@ -1478,11 +1508,17 @@ fn build_ui(app: &adw::Application) {
                     "Connect via USB (unlock and tap Trust This Computer) or pair for Wi-Fi mirroring.",
                 ));
                 stop_mirror.set_label("Stop");
+                restart_mirror_lbl.set_label("Restart");
                 restart_mirror_btn.set_tooltip_text(Some("Restart mirroring session"));
+                menu_notif_lbl.set_label("Notifications");
+                menu_wake_lbl.set_label("Wake");
+                menu_bright_down_lbl.set_label("Brightness -");
+                menu_bright_up_lbl.set_label("Brightness +");
+                menu_kbd_lbl.set_label("Keyboard");
                 scan_wifi_btn.set_label("Scan");
                 pair_wifi_btn.set_label("Pair USB");
                 anti_blank_dismiss_btn.set_label("Dismiss");
-                stealth_quick_btn.set_label("Stealth Dim");
+                stealth_quick_lbl.set_label("Stealth Dim");
                 if !mirror_active.get() {
                     live_telemetry_pill.set_label("Ready");
                     mirror_status.set_label("Idle — select a paired iPhone");
@@ -1572,11 +1608,17 @@ fn build_ui(app: &adw::Application) {
                     "Sambungkan via USB (buka kunci & ketuk Percayai Komputer Ini) atau pasangkan untuk mirroring Wi-Fi.",
                 ));
                 stop_mirror.set_label("Berhenti");
+                restart_mirror_lbl.set_label("Mulai Ulang");
                 restart_mirror_btn.set_tooltip_text(Some("Mulai ulang sesi mirroring"));
+                menu_notif_lbl.set_label("Notifikasi");
+                menu_wake_lbl.set_label("Bangunkan");
+                menu_bright_down_lbl.set_label("Kecerahan -");
+                menu_bright_up_lbl.set_label("Kecerahan +");
+                menu_kbd_lbl.set_label("Papan Ketik");
                 scan_wifi_btn.set_label("Pindai");
                 pair_wifi_btn.set_label("Atur USB");
                 anti_blank_dismiss_btn.set_label("Tutup");
-                stealth_quick_btn.set_label("Redupkan Layar");
+                stealth_quick_lbl.set_label("Stealth Dim");
                 if !mirror_active.get() {
                     live_telemetry_pill.set_label("Siap");
                     mirror_status.set_label("Siaga — pilih iPhone yang terhubung");
@@ -2165,7 +2207,7 @@ fn build_ui(app: &adw::Application) {
         let status = status_message.clone();
         let updates = device_actions_tx.clone();
         let btn = dim_iphone_btn.clone();
-        let quick = stealth_quick_btn.clone();
+        let quick = stealth_quick_switch.clone();
         let suppress = suppress_stealth_signal.clone();
         let settings = app_settings.clone();
         move |_| {
@@ -2174,8 +2216,9 @@ fn build_ui(app: &adw::Application) {
             suppress.set(true);
             quick.set_active(true);
             suppress.set(false);
+            let op_gen = next_stealth_op_gen();
             spawn_device_action(3, btn.clone(), status.clone(), updates.clone(), move || {
-                set_iphone_stealth_dim(true, rs)
+                set_iphone_stealth_dim_serialized(true, rs, op_gen)
             });
         }
     });
@@ -2183,7 +2226,7 @@ fn build_ui(app: &adw::Application) {
         let status = status_message.clone();
         let updates = device_actions_tx.clone();
         let btn = restore_iphone_btn.clone();
-        let quick = stealth_quick_btn.clone();
+        let quick = stealth_quick_switch.clone();
         let suppress = suppress_stealth_signal.clone();
         let settings = app_settings.clone();
         move |_| {
@@ -2192,8 +2235,9 @@ fn build_ui(app: &adw::Application) {
             suppress.set(true);
             quick.set_active(false);
             suppress.set(false);
+            let op_gen = next_stealth_op_gen();
             spawn_device_action(4, btn.clone(), status.clone(), updates.clone(), move || {
-                set_iphone_stealth_dim(false, rs)
+                set_iphone_stealth_dim_serialized(false, rs, op_gen)
             });
         }
     });
@@ -2232,20 +2276,21 @@ fn build_ui(app: &adw::Application) {
             gtk::glib::Propagation::Proceed
         }
     });
-    stealth_quick_btn.connect_toggled({
+    stealth_quick_switch.connect_active_notify({
         let status = status_message.clone();
         let updates = device_actions_tx.clone();
         let btn = dim_iphone_btn.clone();
         let suppress = suppress_stealth_signal.clone();
         let settings = app_settings.clone();
-        move |toggle| {
+        move |sw| {
             if suppress.get() {
                 return;
             }
-            let want = toggle.is_active();
+            let want = sw.is_active();
             let rs = settings.borrow().restore_steps;
+            let op_gen = next_stealth_op_gen();
             spawn_device_action(3, btn.clone(), status.clone(), updates.clone(), move || {
-                set_iphone_stealth_dim(want, rs)
+                set_iphone_stealth_dim_serialized(want, rs, op_gen)
             });
         }
     });
@@ -2257,7 +2302,7 @@ fn build_ui(app: &adw::Application) {
         let lang = lang_en_flag.clone();
         let entry = passcode_entry.clone();
         let settings = app_settings.clone();
-        let stealth_btn = stealth_quick_btn.clone();
+        let stealth_sw = stealth_quick_switch.clone();
         let suppress_stealth = suppress_stealth_signal.clone();
         let auto_unlock_sw = auto_unlock_switch.clone();
         let auto_stealth_sw = auto_stealth_switch.clone();
@@ -2270,7 +2315,7 @@ fn build_ui(app: &adw::Application) {
             entry.set_text("");
             pin_flag.set(false);
             suppress_stealth.set(true);
-            stealth_btn.set_active(false);
+            stealth_sw.set_active(false);
             suppress_stealth.set(false);
             row.set_subtitle(&escape_adw(if lang.get() {
                 "Not saved yet (stored in GNOME Secret Service)"
@@ -2617,6 +2662,19 @@ fn build_ui(app: &adw::Application) {
         })
     };
 
+    let (deps_install_tx, deps_install_rx) = mpsc::channel::<Result<String, String>>();
+    register_bg_ui_pump({
+        let hub = wizard_hub.clone();
+        move || {
+            while let Ok(res) = deps_install_rx.try_recv() {
+                match res {
+                    Ok(msg) => hub.notify_deps_install_result(true, msg),
+                    Err(err) => hub.notify_deps_install_result(false, err),
+                }
+            }
+        }
+    });
+
     add_device_btn.connect_clicked({
         let parent = window.clone();
         let hub = wizard_hub.clone();
@@ -2625,8 +2683,24 @@ fn build_ui(app: &adw::Application) {
         let mirror_tx = mirror_commands_tx.clone();
         let status = mirror_status.clone();
         let start_fn = dispatch_wizard_start.clone();
+        let deps_tx = deps_install_tx.clone();
         move |_| {
             let actions = device_manager::WizardActions {
+                on_install_deps: {
+                    let tx = deps_tx.clone();
+                    Rc::new(move |script| {
+                        let tx = tx.clone();
+                        let _ = thread::Builder::new()
+                            .name("iphone-deps-install".to_string())
+                            .spawn(move || {
+                                let res = diagnostics::install_missing_dependencies_with_pkexec(
+                                    &script,
+                                );
+                                let _ = tx.send(res);
+                                wake_bg_ui_pumps();
+                            });
+                    })
+                },
                 on_refresh: {
                     let stx = scan_tx.clone();
                     Rc::new(move || {
@@ -2685,12 +2759,12 @@ fn build_ui(app: &adw::Application) {
                 let status = mirror_status.clone();
                 let settings = app_settings.clone();
                 let stop_btn = stop_mirror.clone();
-                let stealth_btn = stealth_quick_btn.clone();
+                let stealth_sw = stealth_quick_switch.clone();
                 let suppress_stealth = suppress_stealth_signal.clone();
                 let actions_tx = device_actions_tx.clone();
                 move |_| {
                     suppress_stealth.set(true);
-                    stealth_btn.set_active(false);
+                    stealth_sw.set_active(false);
                     suppress_stealth.set(false);
                     let rs = settings.borrow().restore_steps;
                     let auto_lock = settings.borrow().auto_lock_on_disconnect;
@@ -2727,7 +2801,9 @@ fn build_ui(app: &adw::Application) {
                 let tx = mirror_commands_tx.clone();
                 let status = mirror_status.clone();
                 let settings = app_settings.clone();
+                let pop = unified_popover.clone();
                 move |_| {
+                    pop.popdown();
                     let rs = settings.borrow().restore_steps;
                     status.set_label("Restarting mirroring session...");
                     let tx_thread = tx.clone();
@@ -2765,7 +2841,7 @@ fn build_ui(app: &adw::Application) {
                 anti_blank_label,
                 quick_nav_box,
                 hardware_buttons,
-                stealth_quick_btn.clone(),
+                stealth_quick_switch.clone(),
                 status_message.clone(),
                 mirror_status.clone(),
                 live_telemetry_pill,
@@ -2807,7 +2883,7 @@ fn build_ui(app: &adw::Application) {
         let router = input_router.clone();
         let paste = trigger_paste_pc.clone();
         let wake_btn = wake_unlock_btn.clone();
-        let stealth_btn = stealth_quick_btn.clone();
+        let stealth_sw = stealth_quick_switch.clone();
         let status = status_message.clone();
         let dev_tx = device_actions_tx.clone();
         let clip_snap = iphone_clip_snapshot.clone();
@@ -2884,7 +2960,9 @@ fn build_ui(app: &adw::Application) {
                     }
                     UiShortcutCommand::WakeUnlock => wake_btn.emit_clicked(),
                     UiShortcutCommand::ToggleStealth => {
-                        stealth_btn.set_active(!stealth_btn.is_active())
+                        if stealth_sw.is_sensitive() {
+                            stealth_sw.set_active(!stealth_sw.is_active());
+                        }
                     }
                     UiShortcutCommand::SwipeBack => {
                         let tx = dev_tx.clone();
@@ -2918,7 +2996,7 @@ fn build_ui(app: &adw::Application) {
         TrayStateSnapshot {
             startup: launch_startup_switch.is_active(),
             landscape: landscape_btn.is_active(),
-            stealth: stealth_quick_btn.is_active(),
+            stealth: stealth_quick_switch.is_active(),
             muted: quick_mute_btn.is_active(),
         },
     ))));
@@ -2926,14 +3004,14 @@ fn build_ui(app: &adw::Application) {
         let tray_host = tray_host.clone();
         let startup_sw = launch_startup_switch.clone();
         let land_btn = landscape_btn.clone();
-        let stealth_btn = stealth_quick_btn.clone();
+        let stealth_sw = stealth_quick_switch.clone();
         let mute_btn = quick_mute_btn.clone();
         Rc::new(move || {
             if let Some(ref host) = *tray_host.borrow() {
                 host.update_state(TrayStateSnapshot {
                     startup: startup_sw.is_active(),
                     landscape: land_btn.is_active(),
-                    stealth: stealth_btn.is_active(),
+                    stealth: stealth_sw.is_active(),
                     muted: mute_btn.is_active(),
                 });
             }
@@ -2949,7 +3027,7 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let sync = sync_tray_state.clone();
-        stealth_quick_btn.connect_toggled(move |_| sync());
+        stealth_quick_switch.connect_active_notify(move |_| sync());
     }
     {
         let sync = sync_tray_state.clone();
@@ -2959,7 +3037,7 @@ fn build_ui(app: &adw::Application) {
         let win = window.clone();
         let startup_sw = launch_startup_switch.clone();
         let land_btn = landscape_btn.clone();
-        let stealth_btn = stealth_quick_btn.clone();
+        let stealth_sw = stealth_quick_switch.clone();
         let mute_btn = quick_mute_btn.clone();
         let check_upd = trigger_update_check.clone();
         let quitting = quitting_flag.clone();
@@ -2978,7 +3056,11 @@ fn build_ui(app: &adw::Application) {
                     }
                     TrayEvent::ToggleStartup => startup_sw.set_active(!startup_sw.is_active()),
                     TrayEvent::ToggleLandscape => land_btn.set_active(!land_btn.is_active()),
-                    TrayEvent::ToggleStealth => stealth_btn.set_active(!stealth_btn.is_active()),
+                    TrayEvent::ToggleStealth => {
+                        if stealth_sw.is_sensitive() {
+                            stealth_sw.set_active(!stealth_sw.is_active());
+                        }
+                    }
                     TrayEvent::ToggleMute => mute_btn.set_active(!mute_btn.is_active()),
                     TrayEvent::CheckUpdates => {
                         win.present();
@@ -3172,6 +3254,28 @@ where
         stealthed = true;
     }
     Ok(AutoConnectOutcome { unlocked, stealthed })
+}
+
+static STEALTH_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+static STEALTH_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn next_stealth_op_gen() -> u64 {
+    STEALTH_OP_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn set_iphone_stealth_dim_serialized(
+    enabled: bool,
+    restore_steps: u32,
+    op_gen: u64,
+) -> Result<String, String> {
+    let _guard = STEALTH_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if STEALTH_OP_GEN.load(Ordering::Acquire) != op_gen {
+        return Ok("Superseded by newer Stealth Dim toggle.".into());
+    }
+    set_iphone_stealth_dim(enabled, restore_steps)
 }
 
 fn set_iphone_stealth_dim(enabled: bool, restore_steps: u32) -> Result<String, String> {
@@ -4099,7 +4203,7 @@ fn attach_mirror_updates(
     anti_blank_label: gtk::Label,
     quick_nav_box: gtk::Box,
     hardware_buttons: Vec<gtk::Button>,
-    stealth_quick_btn: gtk::ToggleButton,
+    stealth_quick_switch: gtk::Switch,
     message: gtk::Label,
     mirror_status: gtk::Label,
     telemetry_pill: gtk::Label,
@@ -4254,7 +4358,7 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(true);
                     }
-                    stealth_quick_btn.set_sensitive(true);
+                    stealth_quick_switch.set_sensitive(true);
                     let short = udid.chars().take(8).collect::<String>();
                     conn_title.set_label(&format!("Connecting to {short}"));
                     conn_detail.set_label("Waiting for secure device handshake...");
@@ -4325,9 +4429,9 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(false);
                     }
-                    stealth_quick_btn.set_sensitive(false);
+                    stealth_quick_switch.set_sensitive(false);
                     suppress_stealth_signal.set(true);
-                    stealth_quick_btn.set_active(false);
+                    stealth_quick_switch.set_active(false);
                     suppress_stealth_signal.set(false);
                     picture.set_paintable(gtk::gdk::Paintable::NONE);
                     if let Ok(mut f) = latest_frame.lock() {
@@ -4403,9 +4507,9 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(false);
                     }
-                    stealth_quick_btn.set_sensitive(false);
+                    stealth_quick_switch.set_sensitive(false);
                     suppress_stealth_signal.set(true);
-                    stealth_quick_btn.set_active(false);
+                    stealth_quick_switch.set_active(false);
                     suppress_stealth_signal.set(false);
                     picture.set_paintable(gtk::gdk::Paintable::NONE);
                     if let Ok(mut f) = latest_frame.lock() {
@@ -4499,7 +4603,7 @@ fn attach_mirror_updates(
         let stealth_sync = pending_auto_stealth_sync.swap(-1, Ordering::SeqCst);
         if stealth_sync >= 0 {
             suppress_stealth_signal.set(true);
-            stealth_quick_btn.set_active(stealth_sync == 1);
+            stealth_quick_switch.set_active(stealth_sync == 1);
             suppress_stealth_signal.set(false);
         }
         if let Some(auto_msg) = pending_auto_status.lock().ok().and_then(|mut slot| slot.take()) {
@@ -6067,5 +6171,76 @@ mod tests {
         hub.notify_wifi_setup_result(true, "Paired".to_string());
         // Listener 1 unsubscribed itself re-entrantly; only listener 2 must fire now.
         assert_eq!(*seen.borrow(), vec![(100, true)]);
+    }
+
+    #[test]
+    fn build_dependency_install_script_covers_apt_dnf_and_service_only() {
+        assert_eq!(
+            diagnostics::build_dependency_install_script(
+                Some(diagnostics::LinuxPkgManager::Apt),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+        let apt_script = diagnostics::build_dependency_install_script(
+            Some(diagnostics::LinuxPkgManager::Apt),
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(apt_script.contains("apt-get install -y usbmuxd"));
+        assert!(apt_script.contains("gstreamer1.0-libav"));
+        assert!(apt_script.contains("bluez"));
+        assert!(apt_script.contains("systemctl enable --now usbmuxd"));
+
+        let svc_only = diagnostics::build_dependency_install_script(
+            Some(diagnostics::LinuxPkgManager::Pacman),
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(svc_only, "systemctl enable --now usbmuxd avahi-daemon");
+    }
+
+    #[test]
+    fn wizard_hub_notifies_deps_install_outcome_and_unsubscribes() {
+        let hub = device_manager::DeviceWizardHub::new();
+        let seen = Rc::new(RefCell::new(Vec::<(bool, String)>::new()));
+        let sub_id = hub.subscribe_deps({
+            let seen = seen.clone();
+            Rc::new(move |outcome| {
+                if let Some((ok, msg)) = outcome {
+                    seen.borrow_mut().push((*ok, msg.clone()));
+                }
+            })
+        });
+        hub.notify_deps_install_result(false, "Cancelled".to_string());
+        assert_eq!(*seen.borrow(), vec![(false, "Cancelled".to_string())]);
+        hub.unsubscribe(sub_id);
+        hub.notify_deps_install_result(true, "Done".to_string());
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stealth_op_gen_supersedes_stale_concurrent_toggles() {
+        let g1 = next_stealth_op_gen();
+        let g2 = next_stealth_op_gen();
+        let g3 = next_stealth_op_gen();
+        assert!(g1 < g2 && g2 < g3);
+        let msg = set_iphone_stealth_dim_serialized(false, 4, g1).unwrap();
+        assert_eq!(msg, "Superseded by newer Stealth Dim toggle.");
     }
 }
