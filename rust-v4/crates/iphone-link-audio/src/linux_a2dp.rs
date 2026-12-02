@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const SOURCE_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+const SOURCE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOOPBACK_STARTUP_WAIT: Duration = Duration::from_millis(250);
 const A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
 
@@ -73,6 +73,117 @@ pub fn disconnect(bluetooth_address: &str) -> Result<(), String> {
     disconnect_bluetooth_profile(&address)
 }
 
+fn find_bluez_device_object_path(address: &str) -> String {
+    let dev_suffix = format!("dev_{}", address.replace(':', "_"));
+    let mut adapters: Vec<String> = std::fs::read_dir("/sys/class/bluetooth")
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("hci"))
+        .collect();
+    adapters.sort();
+    if adapters.len() > 1 {
+        for hci in &adapters {
+            let candidate = format!("/org/bluez/{hci}/{dev_suffix}");
+            if Command::new("gdbus")
+                .args([
+                    "call",
+                    "--system",
+                    "--dest",
+                    "org.bluez",
+                    "--object-path",
+                    &candidate,
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.bluez.Device1",
+                    "Address",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return candidate;
+            }
+        }
+    }
+    let hci = adapters.first().map(String::as_str).unwrap_or("hci0");
+    format!("/org/bluez/{hci}/{dev_suffix}")
+}
+
+/// Parses `bluetoothctl devices` output lines (`Device AA:BB:CC:DD:EE:FF Name`) into `(MAC, Name)`.
+pub fn parse_bluetoothctl_devices(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("Device ")?;
+            let (mac_raw, name_raw) = rest.split_once(char::is_whitespace)?;
+            let mac = normalize_bluetooth_address(mac_raw)?;
+            let name = name_raw.trim().to_string();
+            if name.is_empty() {
+                None
+            } else {
+                Some((mac, name))
+            }
+        })
+        .collect()
+}
+
+/// Resolves the best paired BlueZ MAC matching `preferred_name` when `preferred_bt_mac` is absent.
+pub fn match_paired_bluetooth_address(
+    devices: &[(String, String)],
+    preferred_name: Option<&str>,
+) -> Option<String> {
+    let pref = preferred_name
+        .map(super::normalize_bt_friendly_name)
+        .filter(|s| !s.is_empty());
+    if let Some(ref target) = pref {
+        if let Some((mac, _)) = devices
+            .iter()
+            .find(|(_, name)| super::normalize_bt_friendly_name(name) == *target)
+        {
+            return Some(mac.clone());
+        }
+        if target.len() >= 3 {
+            if let Some((mac, _)) = devices.iter().find(|(_, name)| {
+                let norm = super::normalize_bt_friendly_name(name);
+                !norm.is_empty() && (norm.contains(target.as_str()) || target.contains(norm.as_str()))
+            }) {
+                return Some(mac.clone());
+            }
+        }
+    }
+    if devices.len() == 1 {
+        let low = devices[0].1.to_ascii_lowercase();
+        if low.contains("iphone") || low.contains("ipad") {
+            return Some(devices[0].0.clone());
+        }
+    }
+    None
+}
+
+/// Resolves an iPhone Bluetooth MAC from `preferred_bt_mac` or paired BlueZ devices by name.
+pub fn resolve_bluetooth_address(
+    preferred_bt_mac: Option<&str>,
+    preferred_name: Option<&str>,
+) -> Option<String> {
+    if let Some(mac) = preferred_bt_mac.and_then(normalize_bluetooth_address) {
+        return Some(mac);
+    }
+    for args in [&["devices", "Paired"][..], &["devices"][..]] {
+        if let Ok(out) = Command::new("bluetoothctl").args(args).output() {
+            if out.status.success() {
+                let devices = parse_bluetoothctl_devices(&String::from_utf8_lossy(&out.stdout));
+                if let Some(mac) = match_paired_bluetooth_address(&devices, preferred_name) {
+                    return Some(mac);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn disconnect_bluetooth_profile(address: &str) -> Result<(), String> {
     if let Ok(output) = Command::new("bluetoothctl")
         .args(["--timeout", "4", "disconnect", address])
@@ -87,7 +198,7 @@ fn disconnect_bluetooth_profile(address: &str) -> Result<(), String> {
         }
     }
 
-    let dev_path = format!("/org/bluez/hci0/dev_{}", address.replace(':', "_"));
+    let dev_path = find_bluez_device_object_path(address);
     if let Ok(output) = Command::new("gdbus")
         .args([
             "call",
@@ -108,21 +219,57 @@ fn disconnect_bluetooth_profile(address: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn try_connect_a2dp_profile_gdbus(address: &str, stop: &AtomicBool) -> Result<(bool, String), String> {
+    let dev_path = find_bluez_device_object_path(address);
+    let gdbus = Command::new("gdbus")
+        .args([
+            "call",
+            "--system",
+            "--dest",
+            "org.bluez",
+            "--object-path",
+            &dev_path,
+            "--method",
+            "org.bluez.Device1.ConnectProfile",
+            A2DP_SOURCE_UUID,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not launch gdbus for BlueZ ConnectProfile: {error}"))?;
+    let output = wait_for_command(gdbus, CONNECT_TIMEOUT, stop)?;
+    let detail = command_detail(&output);
+    let already = detail.to_ascii_lowercase().contains("alreadyconnected");
+    Ok((output.status.success() || already, detail))
+}
+
 pub fn start(
     bluetooth_address: &str,
     stop: &AtomicBool,
 ) -> Result<(A2dpLoopback, String), String> {
     let address = normalize_bluetooth_address(bluetooth_address)
         .ok_or_else(|| "The active iPhone session has no valid Bluetooth address.".to_string())?;
-    let (connect_ok, connect_detail) = connect_bluetooth_profile(&address, stop)?;
 
-    let source_deadline = Instant::now() + SOURCE_WAIT_TIMEOUT;
+    // Fast path: if PipeWire already exposes an A2DP Audio/Source for this iPhone, bind immediately.
+    let (connect_ok, connect_detail) = if find_any_a2dp_source(&address)?.is_some() {
+        (true, "Bluetooth audio source already active.".to_string())
+    } else {
+        connect_bluetooth_profile(&address, stop)?
+    };
+
+    let started = Instant::now();
+    let source_deadline = started + SOURCE_WAIT_TIMEOUT;
+    let mut profile_nudged = false;
     let source = loop {
         if stop.load(Ordering::SeqCst) {
             return Err("Bluetooth audio connection was cancelled.".to_string());
         }
         if let Some(source) = find_any_a2dp_source(&address)? {
             break source;
+        }
+        if !profile_nudged && started.elapsed() >= Duration::from_secs(4) {
+            profile_nudged = true;
+            let _ = try_connect_a2dp_profile_gdbus(&address, stop);
         }
         if Instant::now() >= source_deadline {
             return Err(if connect_ok {
@@ -150,6 +297,13 @@ pub fn start(
 }
 
 fn connect_bluetooth_profile(address: &str, stop: &AtomicBool) -> Result<(bool, String), String> {
+    // Prefer direct A2DP Source ConnectProfile first so unrelated PAN/PBAP/MAP profiles cannot fail connect.
+    let last_detail = match try_connect_a2dp_profile_gdbus(address, stop) {
+        Ok((true, detail)) => return Ok((true, detail)),
+        Ok((false, detail)) => detail,
+        Err(err) => err,
+    };
+
     if let Ok(child) = Command::new("bluetoothctl")
         .arg("--timeout")
         .arg(CONNECT_TIMEOUT.as_secs().to_string())
@@ -160,30 +314,16 @@ fn connect_bluetooth_profile(address: &str, stop: &AtomicBool) -> Result<(bool, 
         .spawn()
     {
         let output = wait_for_command(child, CONNECT_TIMEOUT, stop)?;
-        return Ok((output.status.success(), command_detail(&output)));
+        let detail = command_detail(&output);
+        let low = detail.to_ascii_lowercase();
+        let ok = output.status.success() || low.contains("connection successful");
+        return Ok((ok, if detail.is_empty() { last_detail } else { detail }));
     }
 
-    let dev_path = format!("/org/bluez/hci0/dev_{}", address.replace(':', "_"));
-    let gdbus = Command::new("gdbus")
-        .args([
-            "call",
-            "--system",
-            "--dest",
-            "org.bluez",
-            "--object-path",
-            &dev_path,
-            "--method",
-            "org.bluez.Device1.ConnectProfile",
-            A2DP_SOURCE_UUID,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            format!("Neither bluetoothctl nor gdbus is available to connect Bluetooth audio: {error}")
-        })?;
-    let output = wait_for_command(gdbus, CONNECT_TIMEOUT, stop)?;
-    Ok((output.status.success(), command_detail(&output)))
+    if !last_detail.is_empty() {
+        return Ok((false, last_detail));
+    }
+    Err("Neither gdbus nor bluetoothctl is available to connect Bluetooth audio.".to_string())
 }
 
 fn start_pw_loopback(source: &str) -> Result<Child, String> {
@@ -415,12 +555,18 @@ fn find_a2dp_source(dump: &Value, bluetooth_address: &str) -> Result<Option<Stri
         let Some(properties) = node.pointer("/info/props") else {
             continue;
         };
-        if properties.get("media.class").and_then(Value::as_str) != Some("Audio/Source") {
+        let Some(media_class) = properties.get("media.class").and_then(Value::as_str) else {
+            continue;
+        };
+        if !(media_class.starts_with("Audio/Source") || media_class == "Stream/Input/Audio") {
             continue;
         }
         let Some(name) = properties.get("node.name").and_then(Value::as_str) else {
             continue;
         };
+        if name.ends_with(".monitor") {
+            continue;
+        }
         let matches_address = [
             "api.bluez5.address",
             "bluez5.address",
@@ -545,5 +691,44 @@ mod tests {
         assert!(!is_valid_address("AA:BB:CC"));
         assert!(!is_valid_address("not-an-address"));
         assert!(disconnect("AA:BB:CC").is_err());
+    }
+
+    #[test]
+    fn resolves_paired_bluetooth_device_by_name_and_ignores_monitors() {
+        let parsed = parse_bluetoothctl_devices(
+            "Device 1C:E2:09:7A:D2:7A Widew\nDevice 00:11:22:33:44:55 Keychron K2\n",
+        );
+        assert_eq!(
+            match_paired_bluetooth_address(&parsed, Some("Widew")),
+            Some("1C:E2:09:7A:D2:7A".to_string())
+        );
+        assert_eq!(match_paired_bluetooth_address(&parsed, Some("Other")), None);
+
+        let graph = json!([
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "api.bluez5.address": "1C:E2:09:7A:D2:7A",
+                        "node.name": "bluez_output.1C_E2_09_7A_D2_7A.monitor"
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Stream/Input/Audio",
+                        "api.bluez5.address": "1C:E2:09:7A:D2:7A",
+                        "node.name": "bluez_input.1C_E2_09_7A_D2_7A.a2dp-source"
+                    }
+                }
+            }
+        ]);
+        assert_eq!(
+            find_a2dp_source(&graph, "1C:E2:09:7A:D2:7A").unwrap(),
+            Some("bluez_input.1C_E2_09_7A_D2_7A.a2dp-source".to_string())
+        );
     }
 }

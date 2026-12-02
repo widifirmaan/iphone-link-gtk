@@ -1212,14 +1212,11 @@ fn start_global_pc_audio_bridge_impl(
     preferred_bt_mac: Option<&str>,
     wait_ready_ms: u64,
 ) -> (bool, String) {
-    let Some(bluetooth_address) = preferred_bt_mac
-        .map(str::trim)
-        .filter(|address| !address.is_empty())
-        .map(str::to_string)
+    let Some(bluetooth_address) = linux_a2dp::resolve_bluetooth_address(preferred_bt_mac, preferred_name)
     else {
         return (
             false,
-            "The active iPhone session did not provide a Bluetooth address. Start mirroring and retry."
+            "The active iPhone session did not provide a Bluetooth address or matching paired BlueZ device. Start mirroring and retry."
                 .to_string(),
         );
     };
@@ -1306,6 +1303,7 @@ fn start_global_pc_audio_bridge_impl(
             let _ = ready_tx.send((true, active_detail));
 
             let mut last_source_check = std::time::Instant::now();
+            let mut missing_source_streak = 0u8;
             let mut disconnected = false;
             let mut bridge_error = None;
             while !stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1323,10 +1321,15 @@ fn start_global_pc_audio_bridge_impl(
                 if last_source_check.elapsed() >= Duration::from_secs(2) {
                     last_source_check = std::time::Instant::now();
                     match linux_a2dp::source_is_available(&bluetooth_address) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            missing_source_streak = 0;
+                        }
                         Ok(false) => {
-                            disconnected = true;
-                            break;
+                            missing_source_streak = missing_source_streak.saturating_add(1);
+                            if missing_source_streak >= 3 {
+                                disconnected = true;
+                                break;
+                            }
                         }
                         Err(error) => {
                             bridge_error = Some(error);

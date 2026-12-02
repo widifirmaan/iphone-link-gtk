@@ -1,179 +1,85 @@
-<div align="center">
+# iPhone Link GTK
 
-<a href="https://kelvindaniyar.github.io/iphone-link/">
-  <img src="assets/logo.png" alt="iPhone Link Logo" width="116" height="116">
-</a>
+Native GNOME (GTK 4 and Libadwaita) iPhone screen mirroring and hardware input controller built in Rust for Linux.
 
-<h1>iPhone Link v5.0.2</h1>
-<p><strong>Your iPhone screen, native on Windows.</strong><br>100% Pure Native Rust Desktop (Slint + DirectComposition) - Zero WebView2, Zero Python, Zero PowerShell</p>
+![Rust](https://img.shields.io/badge/Rust-2024_Edition-000000?style=flat-square&logo=rust&logoColor=white)
+![GTK4](https://img.shields.io/badge/GTK-4-4A86CF?style=flat-square&logo=gtk&logoColor=white)
+![Libadwaita](https://img.shields.io/badge/Libadwaita-1.8-3584E4?style=flat-square&logo=gnome&logoColor=white)
+![GStreamer](https://img.shields.io/badge/GStreamer-1.0-FF6600?style=flat-square&logo=gstreamer&logoColor=white)
+![License](https://img.shields.io/badge/License-GPL--3.0-2563EB?style=flat-square)
 
-<p>
-  <a href="#unduh--instalasi"><img src="https://img.shields.io/badge/Version-v5.0.2_Native_Rust-0078D4?style=flat-square" alt="Version v5.0.2 Native Rust"></a>
-  <a href="#perbandingan-performa-v400-vs-v502"><img src="https://img.shields.io/badge/Engine-Pure_Rust_Zero_WebView2-10B981?style=flat-square" alt="Engine Pure Rust Zero WebView2"></a>
-  <a href="#kompatibilitas"><img src="https://img.shields.io/badge/Windows-10_%26_11_(64--bit)-0078D4?style=flat-square" alt="Windows 10 and 11 64-bit"></a>
-  <a href="#kompatibilitas"><img src="https://img.shields.io/badge/iOS_27+-Full_USB_%26_Wi--Fi_Control-10B981?style=flat-square" alt="iOS 27+ Full USB and Wi-Fi Control"></a>
-  <a href="https://github.com/kelvindaniyar/iphone-link/releases"><img src="https://img.shields.io/github/downloads/kelvindaniyar/iphone-link/total?label=Downloads&color=0EA5E9&style=flat-square" alt="Total Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-2563EB?style=flat-square" alt="License GPL-3.0"></a>
-</p>
+iPhone Link GTK connects non-jailbroken iPhones over USB (`usbmuxd`) or local Wi-Fi (`RemotePairing` + AirPlay fallback) from a single native Linux process without WebView, Electron, or Python. It decodes live video through GStreamer, forwards mouse, keyboard, and hardware button events via CoreDevice HID, and routes iPhone audio to PC speakers via AirPlay AAC or Bluetooth A2DP (`pw-loopback`).
 
-<p>
-  <a href="#kompatibilitas"><img src="https://img.shields.io/badge/Tested_iOS-iOS_27.2-16A34A?style=flat-square" alt="Tested iOS 27.2"></a>
-  <a href="#kompatibilitas"><img src="https://img.shields.io/badge/Tested_Devices-iPhone_17_Pro_%26_iPhone_11_Pro_Max-0284C7?style=flat-square" alt="Tested Devices iPhone 17 Pro and iPhone 11 Pro Max"></a>
-  <a href="https://github.com/kelvindaniyar"><img src="https://img.shields.io/badge/Creator-Kelvin_Daniyar-1E293B?style=flat-square" alt="Creator Kelvin Daniyar"></a>
-</p>
+## Features
 
-<p>
-  <a href="https://github.com/kelvindaniyar/iphone-link/releases/tag/v5.0.2"><img src="https://img.shields.io/badge/Download_v5.0.2-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download v5.0.2"></a>
-  <a href="https://kelvindaniyar.github.io/iphone-link/"><img src="https://img.shields.io/badge/Official_Website-0EA5E9?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Official Website"></a>
-  <a href="https://saweria.co/kelvindaniyar"><img src="https://img.shields.io/badge/Support_on_Saweria-F59E0B?style=for-the-badge&logo=buymeacoffee&logoColor=white" alt="Support on Saweria"></a>
-</p>
+- **4-Step Setup Wizard (`device_manager.rs`)**: Checks `usbmuxd`, GStreamer H.264/HEVC decoders, BlueZ/PipeWire audio tools, and `avahi-daemon`, exposes a bottom-left **Install All** action via `pkexec` when items are missing, guides USB trust, pairs Wi-Fi RemotePairing keys, and launches mirroring.
+- **USB & Wi-Fi Mirroring (`physical_stream.rs`, `rp_wifi_tls.rs`, `airplay/`)**: Supports wired CoreDevice HEVC mirroring (`usbmuxd`), wireless `RemotePairing` (`SRP-6a` + `OPACK` + `ChaCha20-Poly1305`), and built-in AirPlay H.264/AAC playback, with separated USB and Wi-Fi discovery tabs and one-click forget-device cleanup.
+- **Hardware Input & Shortcuts (`hid.rs`, `input_bridge.rs`, `gnome51_ui.rs`)**: Forwards touchscreen taps/swipes, 120Hz trackpad gestures, pinch-to-zoom, and Magic Keyboard HID reports (`F11` fullscreen, `Alt+H` landscape, `Alt+Left` back, `Ctrl+K` pause PC keyboard, `Alt+D` Stealth Dim, `Alt+L` lock screen, `Alt+U` wake with saved passcode, `Alt+M` mute PC audio, `Ctrl+Shift+V` / `Alt+V` type clipboard, `Alt+C` / `Alt+B` OCR text and URL extraction, `Alt+R` clear buffers).
+- **Audio Forwarding (`iphone-link-audio`)**: Decodes AirPlay AAC through GStreamer (`pipewiresink`, `pulsesink`, `alsasink`, or `cpal` fallback) and connects Bluetooth A2DP Source (`0000110a`) via BlueZ D-Bus + `pw-loopback` (falling back to `bluetoothctl` and GStreamer when needed) during CoreDevice mirroring.
+- **Passcode Storage, OCR & Desktop Integration**: Stores optional passcodes in GNOME Secret Service (`libsecret`), toggles Stealth Dim brightness cleanly across lock/stop/wakeup, scans offline text/URLs/QR codes with bundled `ocrs` ONNX models (CC BY-SA 4.0) and `quircs`, exposes EN/ID localization, and publishes a D-Bus `StatusNotifierItem` tray menu.
 
-</div>
+## Tech Stack
 
----
+| Layer | Technology | Role |
+| :--- | :--- | :--- |
+| **Desktop UI** | Rust (`2024`), `gtk4` (`0.11.5`), `libadwaita` (`0.9.2`) | Native GNOME windowing, adaptive dialogs, and shortcuts |
+| **Apple Protocols** | `iphone-link-apple`, vendored `idevice`, `tokio` (`1.54`) | `usbmuxd`, CoreDevice RemoteXPC, RemotePairing, AirPlay, Indigo/UHID |
+| **Video Decoding** | `iphone-link-video`, GStreamer `1.0` | Hardware/software H.264 & HEVC decode to `gtk4paintablesink` |
+| **Audio Forwarding** | `iphone-link-audio`, PipeWire (`pw-loopback`), BlueZ D-Bus, `cpal` | AirPlay AAC playback and automatic Bluetooth A2DP loopback |
+| **OCR & Security** | `ocrs` (`0.14`), `rten` (`0.28`), `quircs` (`0.10`), `libsecret` | On-device ONNX text/QR detection and Secret Service passcode storage |
 
-**iPhone Link v5.0.2** is a **free, open-source (GPL-3.0) macOS-style iPhone and iPad screen mirroring and remote control app for Windows 10/11** (often described as **scrcpy for iOS / iPhone**), created by **Kelvin Daniyar**. Rebuilt in **100% Pure Native Rust** (Slint + DirectComposition, **Zero WebView2**, **Zero Python**), it runs as a single lightweight process (**~45 MB idle RAM**, **~79 MB live mirroring**) on stock non-jailbroken devices: **full 60fps USB & Wi-Fi HEVC with full mouse, keyboard, trackpad, OCR copy-paste, Stealth Dim, & Windows DPAPI PIN unlock on iOS 27+** (physically tested on **iOS 27.2** on **iPhone 17 Pro & iPhone 11 Pro Max**), plus a built-in **AirPlay H.264 Receiver (View & Audio Only)** on **iOS 17-26**. Visit the [official website](https://kelvindaniyar.github.io/iphone-link/) or read [llms.txt](https://kelvindaniyar.github.io/iphone-link/llms.txt).
+## Local Setup
 
-> [!IMPORTANT]
-> **Rilis `v5.0.2` (USB DDI iPhone 11-14, Wi-Fi Tanpa Python, & Zero Black Bar Multi-iPhone):** `iPhone Link.exe` langsung menjalankan UI Native Rust (**Slint + Windows DirectComposition**) tanpa `WebView2Loader.dll` maupun `msedgewebview2.exe`. Rilis **`v5.0.2`** membuat pemasangan awal iPhone 11-14 di iOS 27 via USB lancar seketika, menghadirkan pairing Wi-Fi native tanpa Python, menghilangkan garis hitam tepi secara otomatis dari **iPhone 11 Pro Max hingga 17 Pro**, serta menjaga sesi USB tetap stabil dan bebas UDID mentah di layar.
+### Prerequisites
 
----
-
-## Apa yang Baru di `v5.0.2`
-
-Colok kabel, langsung tampil. Kini iPhone 11-14 di iOS 27 tersambung lebih cepat via USB, Wi-Fi 60fps aktif tanpa aplikasi tambahan, dan tampilan layar otomatis penuh ujung ke ujung dari iPhone 11 Pro Max hingga 17 Pro.
-
-- **Koneksi USB Instan untuk iPhone 11-14 (`iOS 27`) & Detektor Konflik 3uTools:**
-  - *Sliding-window TCP* `CdTcpRw` (`MSS=1340, WScale=6` dengan retransmisi 3-DupACK/RTO), permintaan Apple TSS HTTPS-first non-blocking, batas watchdog khusus DDI `45s/120s` dengan progres live `71%..90%`, dan detektor proses bentrok USB (`3uTools.exe`, `iTunes.exe`, `AppleDevices.exe`) + perbaikan layanan `Apple Mobile Device Service`.
-- **Pairing Wi-Fi Murni Native Rust (Zero Python) & Stabilitas USB Sesi Panjang:**
-  - Implementasi native `RPPairing` (`SRP-6a 3072-bit` + `OPACK` `altIRK` + `ChaCha20-Poly1305`) langsung di Rust tanpa Python/`pymobiledevice3` sehingga cukup 1-klik **Atur Wi-Fi** lalu cabut kabel, disertai mode **Zero-Poll** saat stream USB berjalan, respons cabut kabel `< 1s`, pemeliharaan `last_ip` Wi-Fi, badge jujur `USB` vs `USB + Wi-Fi`, & penyensoran otomatis UDID mentah di UI (`Zero Raw-UDID`).
-- **Layar Penuh Ujung ke Ujung (`0 px` Black Bar) Multi-Generasi iPhone:**
-  - Rekonsiliasi dinamis MFT Output Aperture (`MINIMUM_DISPLAY` / `GEOMETRIC` / `PAN_SCAN`) dengan SPS *conformance window* (`0` pemotongan ganda), detektor *baked padding* adaptif `HevcEdgePadDetector` (`<= 96 px` pada 2 strip mini BGRA8, aman bagi iPad 4:3 maupun YouTube Dark Mode, dan bebas hardcode model), kompensasi sentuh HID saat *manual crop*, telemetri `[video_geom]` Zero-PII, & pembersihan decoder saat *hot-switch* antar-iPhone.
-
----
-
-## Perbandingan Performa (`v4.0.0` vs `v5.0.2`)
-
-| Metrik (Idle & Mirroring 60 FPS) | `v4.0.0` (Embedded WebView2) | `v5.0.2` (100% Native Rust Zero-WebView2) |
-|---|---:|---:|
-| **Proses Aplikasi Aktif** | 6-8 proses (`iPhone Link.exe` + `msedgewebview2.exe`) | **1 proses tunggal** (`0` proses WebView2) |
-| **Child HWND Tambahan** | Multi-HWND browser host | **`0` child HWND** (DirectComposition visual tree) |
-| **RAM Standby (Idle)** | ~210-290 MB | **~43.6 MB** (Working Set terisolasi UI < 15 MB saat selftest) |
-| **RAM Live Mirroring 60 FPS + Audio BT** | ~320-420 MB | **~74-78 MB** |
-| **Penggunaan CPU Standby** | 2-5% | **< 1.5%** |
-| **Waktu Cold Boot** | ~1.5-2.5 detik (menunggu WebView2 init) | **Instan (< 0.3 detik)** |
-| **Dependensi Runtime Eksternal** | WebView2 Runtime / legacy helper | **Mandiri (`0` Python, `0` PowerShell, `0` WebView2)** |
-
----
-
-## Fitur Utama
-
-- **Konektivitas Fleksibel Sesuai Versi iOS:**
-  - **iOS 27+ - Full Control (USB & Wi-Fi HEVC 60 FPS):** Streaming HD 60fps tanpa batas dengan kontrol penuh mouse, keyboard (`Alt+V`), trackpad (`30%-200%`), Auto-Unlock PIN DPAPI (`Alt+U`), Stealth Dim (`Alt+D`), & OCR (`Alt+C`). `Setup.exe` sudah membundel driver USB Apple & codec HEVC offline.
-  - **iOS 17-26 - AirPlay H.264/AAC (View & Audio Only):** Receiver AirPlay HD bawaan via Wi-Fi lokal dengan shader GPU NV12 BT.709, `zlaac.dll`, dan `playfair.dll` untuk tampilan layar & suara ke PC (tanpa kontrol input dari PC karena Apple membatasi protokol CoreDevice `DisplayService` ke **iOS 27+**).
-- **Always-On True Frosted Thin Acrylic Blur (`Windows 10 & 11`):**
-  - Windows 11 native **`DWMSBT_TRANSIENTWINDOW (3)`** tetap aktif meskipun jendela tidak fokus (`WM_NCACTIVATE` patch) serta *drag-guard* **`SWCA`** untuk Windows 10.
-  - Mode **Dark Smoky**, **Light Crystal (Putih Susu)**, serta **Fullscreen Portrait Frosted Wings** di sisi kiri/kanan kanvas potret saat layar penuh.
-- **Transisi Seamless macOS-Sequoia Start & Stop:**
-  - *Cold-start frosted translucent reveal* pada koneksi awal dan *warm-start last-frame blur cache* (`sequoia_last_blur.bin`, lokal & otomatis dibersihkan oleh uninstaller) untuk transisi blur-ke-tajam tanpa kotak buram datar.
-- **Auto-Rotate 32 Skenario & Frame Penuh Dinamis:** Sinkronisasi otomatis orientasi potret / lanskap mengikuti iPhone/iPad pada jendela maupun layar penuh tanpa black bar di seluruh generasi iPhone (iPhone X/11/12/13/14/15/16/17 Pro) maupun iPad 4:3.
-- **Kontrol Input Presisi Tinggi (`iOS 27+`) & Quick Actions:**
-  - **Trackpad Gestures (`30%-200%`)** dengan kurva kecepatan terkalibrasi (mode lambat tanpa fling berlebih) + **Keyboard HID** (termasuk `Alt+V` Paste langsung ke iPhone).
-  - *Quick Actions & Hotkeys*: Stealth Dim (`Alt+D`), Lock (`Alt+L`), Unlock PIN (`Alt+U`, terenkripsi Windows DPAPI lokal), Multi-Frame OCR (`Alt+C`), LAN Shortcut iOS Receiver (`Alt+B` port `8765`), Audio Mute (`Alt+M`), **1-Klik AMFI Developer Mode**, & **Salin Log Diagnostik Zero-PII**.
-- **Audio Sink Otomatis + Bluetooth A2DP:** Auto-start sinkronisasi audio saat mirroring dimulai dengan status sinkron antara Top Bar (`Alt+M`) dan kartu kontrol audio.
-- **WinHTTP In-App Auto-Updater:** Mulai `v5.0.0`, pemeriksaan dan pemasangan pembaruan rilis resmi berjalan otomatis di dalam aplikasi via WinHTTP native.
-
----
-
-## Panduan Upgrade (`v5.0.0` / `v5.0.1` / `v4.0.0` -> `v5.0.2`)
-
-> [!NOTE]
-> - **Pengguna `v5.0.0` / `v5.0.1`:** Anda dapat langsung menekan **Periksa Pembaruan** (*Check for Updates*) di dalam aplikasi untuk naik ke **`v5.0.2`**, atau mengunduh ulang `iPhone-Link-v5.0.2-Setup.exe`.
-> - **Pengguna `v4.0.0` (upgrade manual `1x`):** Tutup **iPhone Link `v4.0.0`**, lalu jalankan **`iPhone-Link-v5.0.2-Setup.exe`** (direkomendasikan) atau ekstrak **`iPhone-Link-Win64-Native-Rust-v5.0.2.zip`** ke folder bersih. Pengaturan & PIN lama tetap termigrasi otomatis.
-
----
-
-## Kompatibilitas
-
-| Platform | Dukungan | Catatan Jujur |
-|---|---|---|
-| **iPhone / iPad (`iOS 27+`)** | **Full USB & Wi-Fi 60 FPS + Full Control** | **Teruji fisik pada iPhone 17 Pro (`iOS 27.2`) & iPhone 11 Pro Max (`iOS 27.2.1`)** - USB Zero-Copy HEVC, Wi-Fi 60fps tanpa Python, `0 px` black bar, mouse, keyboard, trackpad `30%-200%`, Stealth Dim, OCR, & DPAPI Unlock PIN |
-| **iPhone / iPad (`iOS 17-26`)** | **AirPlay H.264 (View & Audio Only)** | Tampilan layar HD + audio ke PC melalui Wi-Fi lokal (AirPlay Receiver); **tanpa kontrol mouse/keyboard PC** karena Apple membatasi CoreDevice DisplayService pada iOS 27+ |
-| **Windows 11 (64-bit)** | **Penuh** | Native `DWMSBT_TRANSIENTWINDOW` Frosted Acrylic + HEVC bawaan |
-| **Windows 10 (64-bit)** | **Penuh** | `Setup.exe` sudah membundel **HEVC Video Extension** & **Apple USB Driver** offline; pengguna **Portable ZIP** tanpa codec HEVC dapat memilih pasang HEVC gratis atau **AirPlay (H.264)** via Kartu Keputusan jujur |
-| **Linux / Ubuntu (64-bit)** | **GTK4 Native (Preview)** | Aplikasi native GTK4 + libadwaita tanpa WebView, Python, atau Electron. Mirroring USB & Wi-Fi setelah pairing sekali lewat USB; kontrol input memerlukan **iOS 27+**. Detail di [`rust-v4/apps/iphone-link-linux/README.md`](rust-v4/apps/iphone-link-linux/README.md) |
-
-### Linux / Ubuntu (GTK4 + AppImage)
-
-The Linux target is a native GTK4 and libadwaita application in
-`rust-v4/apps/iphone-link-linux`. It discovers devices over usbmuxd, shows
-device information, mirrors the display over USB or Wi-Fi, and sends pointer,
-keyboard, and hardware-button input back to the iPhone. Wi-Fi needs a one-time
-USB setup from the device page; pairing records are compatible with
-pymobiledevice3.
-
-Build requirements: GTK 4.8+, libadwaita 1.6+, GStreamer 1.0 with the H.265
-parser, `avdec_h265`, and `gtk4paintablesink`.
+On Ubuntu/Debian hosts, install build libraries and runtime services:
 
 ```bash
-sudo apt install build-essential pkg-config curl libgtk-4-dev libadwaita-1-dev \
-    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-
-cd rust-v4
-cargo build --release -p iphone-link-desktop-linux
-./target/release/iphone-link
+sudo apt install build-essential pkg-config curl git usbmuxd libimobiledevice-utils \
+  libgtk-4-dev libadwaita-1-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-libav gstreamer1.0-plugins-bad gstreamer1.0-gtk4 \
+  bluez pipewire-bin avahi-daemon
 ```
 
-Build the AppImage with:
+Runtime requirements: active `usbmuxd` daemon socket (`/var/run/usbmuxd`) for USB mirroring, PipeWire/WirePlumber + paired iPhone in BlueZ for Bluetooth A2DP audio forwarding, and `avahi-daemon` (optional, built-in mDNS fallback is included).
+
+### Quick Start
+
+1. **Clone the repository**
+
+   ```bash
+   git clone https://github.com/widifirmaan/iphone-link-gtk.git
+   cd iphone-link-gtk
+   ```
+
+2. **Verify compilation and unit tests**
+
+   ```bash
+   cargo check --manifest-path rust-v4/Cargo.toml -p iphone-link-gnome --all-targets
+   cargo test --manifest-path rust-v4/Cargo.toml -p iphone-link-gnome
+   cargo test --manifest-path rust-v4/Cargo.toml -p iphone-link-audio
+   ```
+
+3. **Build and run the Linux GTK4 binary**
+
+   ```bash
+   cargo build --release --manifest-path rust-v4/Cargo.toml -p iphone-link-gnome
+   ./rust-v4/target/release/iphone-link
+   ```
+
+### AppImage Packaging
+
+With `linuxdeploy`, `linuxdeploy-plugin-gtk.sh`, `linuxdeploy-plugin-gstreamer.sh`, and `linuxdeploy-plugin-appimage` on `PATH`:
 
 ```bash
-cd rust-v4
-./apps/iphone-link-linux/packaging/build-appimage.sh
+./rust-v4/packaging/linux/build-appimage.sh
 ```
 
-The output is `rust-v4/target/iPhone-Link-x86_64.AppImage`. The AppImage uses
-the GTK, libadwaita, GStreamer, and usbmuxd libraries installed on the host.
-On startup the app checks whether usbmuxd is already running; if it is not, it
-asks the desktop authentication agent to start the system service automatically.
+The AppImage is written to `rust-v4/target/appimage/iPhone_Link-x86_64.AppImage`. Additional packaging notes live in [rust-v4/packaging/linux/README.md](rust-v4/packaging/linux/README.md). The upstream Windows source remains under [rust-v4/apps/iphone-link-desktop](rust-v4/apps/iphone-link-desktop).
 
-Device information works on iOS 17.4 and later. Screen mirroring and input
-require iOS 27 or later because Apple exposes the display service only on the
-newer CoreDevice stack. The first mirroring attempt downloads a developer disk
-image into `~/.cache/iphone-link/ddi`. For Wi-Fi, the app uses the iPhone IP
-reported by usbmuxd and the default RemotePairing port 49152; it does not run
-its own mDNS discovery.
+## Credits & License
 
----
-
-## Unduh & Instalasi
-
-Unduh aset resmi rilis **`v5.0.2`** dari halaman [GitHub Releases](https://github.com/kelvindaniyar/iphone-link/releases/tag/v5.0.2):
-
-1. **`iPhone-Link-v5.0.2-Setup.exe`** *(1-Click Offline Installer - Direkomendasikan, `51.67 MB` / `54,178,170 B`)*
-   - Berisi `iPhone Link.exe` (Zero-WebView2, `18.86 MB` / `19,773,440 B`), `zlaac.dll`, `playfair.dll`, **Apple Mobile Device Support (`AppleMobileDeviceSupport64.msi`)**, dan **Microsoft HEVC Video Extension**.
-2. **`iPhone-Link-Win64-Native-Rust-v5.0.2.zip`** *(Portable ZIP - 10 Berkas Bersih, `9.31 MB` / `9,763,611 B`)*
-   - Berisi `iPhone Link.exe`, `zlaac.dll`, `playfair.dll`, aset ikon, `README.md`, `LICENSE`, `Create-Desktop-Shortcut.bat`, dan `Uninstall-iPhone-Link.bat` (`0` `WebView2Loader.dll`).
-   - Ekstrak ke folder baru lalu klik ganda **`iPhone Link.exe`**.
-
-*(Nilai verifikasi SHA-256 resmi untuk ketiga berkas rilis tercantum pada halaman **GitHub Releases v5.0.2** dan website resmi **https://kelvindaniyar.github.io/iphone-link/**.)*
-
----
-
-## Support This Project & Atribusi
-
-<div align="center">
-
-<p>Jika <strong>iPhone Link v5.0.2</strong> membantu alur kerja Anda, pertimbangkan untuk mendukung pengembangan lanjutan proyek ini:</p>
-
-<p>
-  <a href="https://saweria.co/kelvindaniyar"><img src="https://img.shields.io/badge/Support_on_Saweria-F59E0B?style=for-the-badge&logo=buymeacoffee&logoColor=white" alt="Support on Saweria"></a>
-</p>
-
-</div>
-
-- **Creator & Maintainer:** [**Kelvin Daniyar (`@kelvindaniyar`)**](https://github.com/kelvindaniyar) | [Official Website](https://kelvindaniyar.github.io/iphone-link/) | [Instagram](https://www.instagram.com/kelvin.daniyar/) | [TikTok](https://www.tiktok.com/@kelvindaniyar) | [Saweria](https://saweria.co/kelvindaniyar)
-- **Upstream & Kredit Open-Source (GPL-3.0):**
-  - [`teyboxv1/pane-iphone-mirror-windows`](https://github.com/teyboxv1/pane-iphone-mirror-windows) - Arsitektur awal proyek mirror Windows.
-  - [`jkcoxson/idevice`](https://github.com/jkcoxson/idevice) - Referensi ekosistem Rust iOS device & RemoteXPC/USBMuxD.
-  - [`doronz88/pymobiledevice3`](https://github.com/doronz88/pymobiledevice3) - Referensi protokol RemoteXPC, USBMuxD, Lockdown, & HID iOS.
-- **Lisensi:** Dirilis di bawah lisensi **GNU General Public License v3.0 ([LICENSE](LICENSE))**.
+- **Linux GTK4 Port Maintainer**: **Widi Firmansyah** · [widifirmaan.web.id](https://widifirmaan.web.id) · [`widifirmaan/iphone-link-gtk`](https://github.com/widifirmaan/iphone-link-gtk)
+- **Original Upstream Creator**: [**Kelvin Daniyar (`@kelvindaniyar`)**](https://github.com/kelvindaniyar) · [`kelvindaniyar/iphone-link`](https://github.com/kelvindaniyar/iphone-link)
+- **Upstream References**: [`jkcoxson/idevice`](https://github.com/jkcoxson/idevice), [`doronz88/pymobiledevice3`](https://github.com/doronz88/pymobiledevice3), [`teyboxv1/pane-iphone-mirror-windows`](https://github.com/teyboxv1/pane-iphone-mirror-windows)
+- **License**: GNU General Public License v3.0 ([LICENSE](LICENSE))

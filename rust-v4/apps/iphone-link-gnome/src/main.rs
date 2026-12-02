@@ -2021,8 +2021,17 @@ fn build_ui(app: &adw::Application) {
                 btn.remove_css_class("destructive-action");
             }
             iphone_link_apple::airplay::set_airplay_audio_muted(muted);
+            if muted
+                && (iphone_link_audio::is_global_pc_audio_bridge_active()
+                    || iphone_link_audio::is_global_pc_audio_bridge_connecting())
+            {
+                let _ = thread::Builder::new()
+                    .name("iphone-bt-mute".to_string())
+                    .spawn(|| iphone_link_audio::stop_global_pc_audio_bridge());
+            }
             settings.borrow_mut().audio_muted = muted;
             persist();
+            wake_bg_ui_pumps();
         }
     });
 
@@ -4736,6 +4745,26 @@ fn attach_scan_updates(
     render_snapshot
 }
 
+fn resolve_should_attempt_auto_bt(
+    mirror_active: bool,
+    session_ready: bool,
+    airplay_active: bool,
+    audio_muted: bool,
+    audio_off: bool,
+    bridge_busy: bool,
+    attempts: u8,
+    since_last_attempt: Option<Duration>,
+) -> bool {
+    mirror_active
+        && session_ready
+        && !airplay_active
+        && !audio_muted
+        && !audio_off
+        && !bridge_busy
+        && attempts < 3
+        && since_last_attempt.is_none_or(|elapsed| elapsed >= Duration::from_secs(6))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_mirror_updates(
     updates: Receiver<MirrorUpdate>,
@@ -4789,7 +4818,9 @@ fn attach_mirror_updates(
     let mut running_since_without_frame: Option<Instant> = None;
     let mut preserve_error_message = false;
     let mut last_backend_status_refresh = Instant::now();
-    let mut auto_bt_triggered = false;
+    let mut auto_bt_attempts: u8 = 0;
+    let mut auto_bt_last_attempt: Option<Instant> = None;
+    let mut was_pc_audio_muted = app_settings.borrow().audio_muted;
     let mut auto_connect_started = false;
     let mut auto_connect_cancel: Option<Arc<AtomicBool>> = None;
     let mut last_applied_win_size: Option<(i32, i32)> = None;
@@ -4882,7 +4913,8 @@ fn attach_mirror_updates(
                     pending_auto_stealth_sync.store(-1, Ordering::SeqCst);
                     mirror_active = true;
                     first_frame_seen = false;
-                    auto_bt_triggered = false;
+                    auto_bt_attempts = 0;
+                    auto_bt_last_attempt = None;
                     airplay_native_landscape.store(false, Ordering::SeqCst);
                     if inhibit_cookie.get().is_none() {
                         let cookie = app.inhibit(
@@ -4960,8 +4992,11 @@ fn attach_mirror_updates(
                         prev.store(true, Ordering::SeqCst);
                     }
                     auto_connect_started = false;
-                    if auto_bt_triggered {
-                        auto_bt_triggered = false;
+                    auto_bt_attempts = 0;
+                    auto_bt_last_attempt = None;
+                    if iphone_link_audio::is_global_pc_audio_bridge_active()
+                        || iphone_link_audio::is_global_pc_audio_bridge_connecting()
+                    {
                         let _ = thread::Builder::new()
                             .name("iphone-bt-disconnect".to_string())
                             .spawn(|| iphone_link_audio::stop_global_pc_audio_bridge());
@@ -5059,8 +5094,11 @@ fn attach_mirror_updates(
                         prev.store(true, Ordering::SeqCst);
                     }
                     auto_connect_started = false;
-                    if auto_bt_triggered {
-                        auto_bt_triggered = false;
+                    auto_bt_attempts = 0;
+                    auto_bt_last_attempt = None;
+                    if iphone_link_audio::is_global_pc_audio_bridge_active()
+                        || iphone_link_audio::is_global_pc_audio_bridge_connecting()
+                    {
                         let _ = thread::Builder::new()
                             .name("iphone-bt-disconnect".to_string())
                             .spawn(|| iphone_link_audio::stop_global_pc_audio_bridge());
@@ -5178,20 +5216,39 @@ fn attach_mirror_updates(
                     }
                 }
 
-                // Auto-connect Bluetooth A2DP when controlling device is active via CoreDevice HEVC
-                if (phase == "running"
-                    || iphone_link_apple::physical_stream::is_physical_hid_active())
-                    && !auto_bt_triggered
-                    && !mirror::is_airplay_active()
-                {
+                // Auto-connect Bluetooth A2DP audio forwarding during CoreDevice HEVC mirroring
+                let (audio_muted, audio_off) = {
+                    let s = app_settings.borrow();
+                    (s.audio_muted, s.audio_routing == "off")
+                };
+                if was_pc_audio_muted && !audio_muted {
+                    auto_bt_attempts = 0;
+                    auto_bt_last_attempt = None;
+                }
+                was_pc_audio_muted = audio_muted;
+
+                let bridge_busy = iphone_link_audio::is_global_pc_audio_bridge_active()
+                    || iphone_link_audio::is_global_pc_audio_bridge_connecting();
+                if resolve_should_attempt_auto_bt(
+                    mirror_active,
+                    phase == "running"
+                        || iphone_link_apple::physical_stream::is_physical_hid_active(),
+                    mirror::is_airplay_active(),
+                    audio_muted,
+                    audio_off,
+                    bridge_busy,
+                    auto_bt_attempts,
+                    auto_bt_last_attempt.map(|t| t.elapsed()),
+                ) {
                     let (udid, name, model, bt_mac) =
                         iphone_link_apple::physical_stream::active_session_device_identity();
-                    if !udid.is_empty() && !bt_mac.is_empty() {
-                        auto_bt_triggered = true;
+                    if !udid.is_empty() && (!bt_mac.is_empty() || !name.is_empty()) {
+                        auto_bt_attempts = auto_bt_attempts.saturating_add(1);
+                        auto_bt_last_attempt = Some(Instant::now());
                         iphone_link_audio::start_global_pc_audio_bridge_nonblocking_for_device(
                             (!name.is_empty()).then_some(name.as_str()),
                             (!model.is_empty()).then_some(model.as_str()),
-                            Some(bt_mac.as_str()),
+                            (!bt_mac.is_empty()).then_some(bt_mac.as_str()),
                         );
                     }
                 }
@@ -6930,5 +6987,79 @@ mod tests {
         let landscape = build_home_combo_swipe_steps(90);
         assert_ne!(landscape[1], portrait[1]);
         assert_eq!(landscape[1].3, 8);
+    }
+
+    #[test]
+    fn auto_bt_forward_respects_mute_off_backoff_and_airplay() {
+        assert!(resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            0,
+            None,
+        ));
+        assert!(!resolve_should_attempt_auto_bt(
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            0,
+            None,
+        ));
+        assert!(!resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            0,
+            None,
+        ));
+        assert!(!resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            0,
+            None,
+        ));
+        assert!(!resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            1,
+            Some(Duration::from_secs(2)),
+        ));
+        assert!(resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            1,
+            Some(Duration::from_secs(6)),
+        ));
+        assert!(!resolve_should_attempt_auto_bt(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            3,
+            Some(Duration::from_secs(30)),
+        ));
     }
 }

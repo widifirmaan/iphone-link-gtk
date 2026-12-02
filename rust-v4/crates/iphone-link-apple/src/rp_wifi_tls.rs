@@ -3216,6 +3216,35 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
     let host_name = crate::wifi::local_hostname();
     let host_id = crate::wifi::host_identifier(&host_name);
     let cached_state = crate::wifi::get_device_wifi_state(&record.udid);
+    let cached_name = cached_state
+        .get("device_name")
+        .or_else(|| cached_state.get("deviceName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cached_model = cached_state
+        .get("marketing_model")
+        .or_else(|| cached_state.get("marketingModel"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cached_bt = cached_state
+        .get("bluetooth_address")
+        .or_else(|| cached_state.get("bluetoothAddress"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if cached_name.is_some() || cached_model.is_some() || cached_bt.is_some() {
+        crate::physical_stream::set_active_session_device_identity(
+            &record.udid,
+            cached_name.as_deref(),
+            cached_model.as_deref(),
+            cached_bt.as_deref(),
+        );
+    }
     let cached_ip = cached_state
         .get("last_ip")
         .or_else(|| cached_state.get("lastIp"))
@@ -3303,8 +3332,8 @@ pub async fn connect_real_apple_rp_wifi_tunnel(
                 crate::physical_stream::set_active_session_device_identity(
                     &record.udid,
                     Some(hname),
-                    None,
-                    None,
+                    cached_model.as_deref(),
+                    cached_bt.as_deref(),
                 );
             }
             for ep in &verified_eps {
