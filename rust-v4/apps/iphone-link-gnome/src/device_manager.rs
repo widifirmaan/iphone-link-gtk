@@ -312,15 +312,24 @@ pub fn open_add_device_wizard(
     deps_spacer.set_vexpand(true);
 
     let deps_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    deps_actions.set_halign(gtk::Align::End);
-    let deps_check_btn = gtk::Button::with_label(tr(en, "Check Again", "Periksa Ulang"));
+    deps_actions.set_hexpand(true);
     let deps_install_btn =
-        gtk::Button::with_label(tr(en, "Install Dependencies", "Pasang Dependensi"));
+        gtk::Button::with_label(tr(en, "Install All", "Pasang Semua"));
+    deps_install_btn.set_tooltip_text(Some(tr(
+        en,
+        "Install all missing required and recommended system dependencies",
+        "Pasang semua dependensi wajib dan disarankan yang belum terpasang",
+    )));
+    deps_install_btn.set_visible(false);
+    let deps_actions_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    deps_actions_spacer.set_hexpand(true);
+    let deps_check_btn = gtk::Button::with_label(tr(en, "Check Again", "Periksa Ulang"));
     let deps_next_btn = gtk::Button::with_label(tr(en, "Continue", "Lanjutkan"));
     deps_next_btn.add_css_class("suggested-action");
     deps_next_btn.set_sensitive(false);
-    deps_actions.append(&deps_check_btn);
     deps_actions.append(&deps_install_btn);
+    deps_actions.append(&deps_actions_spacer);
+    deps_actions.append(&deps_check_btn);
     deps_actions.append(&deps_next_btn);
 
     deps_page.append(&deps_group);
@@ -580,15 +589,16 @@ pub fn open_add_device_wizard(
             } else {
                 status_lbl.set_label(tr(
                     en,
-                    "Required dependencies missing. Click Install Dependencies first.",
-                    "Dependensi wajib belum lengkap. Klik Pasang Dependensi terlebih dahulu.",
+                    "Required dependencies missing. Click Install All first.",
+                    "Dependensi wajib belum lengkap. Klik Pasang Semua terlebih dahulu.",
                 ));
             }
 
             spin.set_visible(busy.get());
             check_btn.set_sensitive(!busy.get());
-            install_btn.set_visible(report.install_script.is_some());
-            install_btn.set_sensitive(!busy.get() && report.install_script.is_some());
+            let can_install = !report.all_ok && report.install_script.is_some();
+            install_btn.set_visible(can_install);
+            install_btn.set_sensitive(!busy.get() && can_install);
             next_btn.set_sensitive(!busy.get() && report.all_required_ok);
             *report_ref.borrow_mut() = report;
         })

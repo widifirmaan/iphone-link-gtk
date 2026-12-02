@@ -874,28 +874,33 @@ pub fn clamp_power_lock_hold_ms(hold_ms: u64) -> u64 {
     hold_ms.clamp(60, 140)
 }
 
-/// Builds orientation-aware bottom-bezel swipe-up steps (`y = 65535 -> 18000`) for HomeCombo.
-/// Anchors touch-down on exact `y = 65535` (held `16 ms`) so iOS SpringBoard claims the gesture
-/// instead of scrolling the foreground app.
-pub fn build_home_combo_swipe_steps(rotation_deg: u32) -> [(bool, u16, u16, u64); 9] {
+/// Builds orientation-aware bottom-bezel swipe-up steps (`y = 65535 -> 20000`) for HomeCombo.
+/// Clears any prior contact directly on the bottom bezel `(xs, ys)` and steps smoothly inside
+/// the bottom `~33 pt` Home Indicator strip (`65535 -> 65150 -> 64600 -> 63900 -> 63000`) before
+/// flicking upward (`57000 -> 46000 -> 33000 -> 20000`), so iOS SpringBoard claims the system
+/// gesture before `UIScrollView` can scroll the foreground app.
+pub fn build_home_combo_swipe_steps(rotation_deg: u32) -> [(bool, u16, u16, u64); 11] {
     let rot = rotation_deg % 360;
     let map = |y: u16| crate::hid::inverse_touch_coords(32768, y, rot);
-    let (x0, y0) = map(32768);
     let (xs, ys) = map(65535);
-    let (x1, y1) = map(58000);
-    let (x2, y2) = map(50000);
-    let (x3, y3) = map(42000);
-    let (x4, y4) = map(34000);
-    let (x5, y5) = map(26000);
-    let (xe, ye) = map(18000);
+    let (b1x, b1y) = map(65150);
+    let (b2x, b2y) = map(64600);
+    let (b3x, b3y) = map(63900);
+    let (b4x, b4y) = map(63000);
+    let (f1x, f1y) = map(57000);
+    let (f2x, f2y) = map(46000);
+    let (f3x, f3y) = map(33000);
+    let (xe, ye) = map(20000);
     [
-        (false, x0, y0, 8),
-        (true, xs, ys, 16),
-        (true, x1, y1, 8),
-        (true, x2, y2, 8),
-        (true, x3, y3, 8),
-        (true, x4, y4, 8),
-        (true, x5, y5, 8),
+        (false, xs, ys, 4),
+        (true, xs, ys, 8),
+        (true, b1x, b1y, 8),
+        (true, b2x, b2y, 8),
+        (true, b3x, b3y, 8),
+        (true, b4x, b4y, 8),
+        (true, f1x, f1y, 8),
+        (true, f2x, f2y, 8),
+        (true, f3x, f3y, 8),
         (true, xe, ye, 8),
         (false, xe, ye, 0),
     ]
@@ -3861,7 +3866,8 @@ fn spawn_physical_hid_worker(
                         PhysicalHidCommand::Touch { contact, .. } => {
                             TOUCH_CONTACT_DOWN.store(*contact, Ordering::SeqCst);
                         }
-                        PhysicalHidCommand::TouchSequence { .. } => {
+                        PhysicalHidCommand::TouchSequence { .. }
+                        | PhysicalHidCommand::HomeCombo => {
                             TOUCH_CONTACT_DOWN.store(false, Ordering::SeqCst);
                         }
                         _ => {}
@@ -4160,7 +4166,7 @@ fn spawn_physical_hid_worker(
                                 }
                             }
                             PhysicalHidCommand::HomeCombo => {
-                                // 1) dtuhidd-FIRST: Force Touch Release + exact bottom bezel y=65535 anchor + flick up (rotation-aware)
+                                // 1) dtuhidd-FIRST: Force Touch Release on exact bottom bezel (xs, ys) + smooth Home Bar micro-steps + flick up (rotation-aware)
                                 ensure_auth_settle();
                                 let swipe_steps = build_home_combo_swipe_steps(
                                     crate::hid::get_active_rotation_deg(),
@@ -4185,13 +4191,22 @@ fn spawn_physical_hid_worker(
                                         "universalhidservice",
                                     )
                                     .await?;
+                                    if let Some(ref mut u) = uhid_xpc {
+                                        u.flush().await;
+                                    }
+                                    router.flush_tx().await;
                                     sent_this_cmd += 1;
                                     if delay_ms > 0 {
-                                        std::thread::sleep(Duration::from_millis(delay_ms));
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                     }
                                 }
-                                // 2) Best-effort non-blocking Indigo Consumer Home (0x0C, 0x0040) capped at 150 ms
+                                // 2) Best-effort non-blocking Indigo Consumer Home (0x0C, 0x0040) capped at 150 ms with flush
                                 if indigo_port > 0 {
+                                    if let Some(ref mut ind) = indigo_xpc {
+                                        if ind.drain_incoming_h2_nonblocking().is_err() {
+                                            indigo_xpc = None;
+                                        }
+                                    }
                                     let down = build_indigo_button_xpc(0x0C, 0x0040, true);
                                     let ind_ok = tokio::time::timeout(
                                         Duration::from_millis(150),
@@ -4209,8 +4224,12 @@ fn spawn_physical_hid_worker(
                                     .and_then(|r| r.ok())
                                     .is_some();
                                     if ind_ok {
+                                        if let Some(ref mut ind) = indigo_xpc {
+                                            ind.flush().await;
+                                        }
+                                        router.flush_tx().await;
                                         sent_this_cmd += 1;
-                                        std::thread::sleep(Duration::from_millis(50));
+                                        tokio::time::sleep(Duration::from_millis(45)).await;
                                         let up = build_indigo_button_xpc(0x0C, 0x0040, false);
                                         if tokio::time::timeout(
                                             Duration::from_millis(150),
@@ -4228,6 +4247,10 @@ fn spawn_physical_hid_worker(
                                         .and_then(|r| r.ok())
                                         .is_some()
                                         {
+                                            if let Some(ref mut ind) = indigo_xpc {
+                                                ind.flush().await;
+                                            }
+                                            router.flush_tx().await;
                                             sent_this_cmd += 1;
                                         }
                                     }
@@ -7717,16 +7740,17 @@ mod tests {
         assert_eq!(clamp_power_lock_hold_ms(500), 140);
 
         let portrait = build_home_combo_swipe_steps(0);
-        assert_eq!(portrait[0], (false, 32768, 32768, 8));
-        assert_eq!(portrait[1], (true, 32768, 65535, 16));
-        assert_eq!(portrait[7], (true, 32768, 18000, 8));
-        assert_eq!(portrait[8], (false, 32768, 18000, 0));
+        assert_eq!(portrait[0], (false, 32768, 65535, 4));
+        assert_eq!(portrait[1], (true, 32768, 65535, 8));
+        assert_eq!(portrait[5], (true, 32768, 63000, 8));
+        assert_eq!(portrait[9], (true, 32768, 20000, 8));
+        assert_eq!(portrait[10], (false, 32768, 20000, 0));
 
         // In 90° clockwise display rotation, bottom bezel transforms via inverse_touch_coords
         let landscape = build_home_combo_swipe_steps(90);
         assert_ne!(landscape[1], portrait[1]);
         assert_eq!(landscape[1].0, true);
-        assert_eq!(landscape[1].3, 16);
-        assert_eq!(landscape[8].0, false);
+        assert_eq!(landscape[1].3, 8);
+        assert_eq!(landscape[10].0, false);
     }
 }

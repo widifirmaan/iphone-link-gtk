@@ -6921,13 +6921,14 @@ mod tests {
         assert_eq!(resolve_named_button("mute").unwrap().2, 50);
 
         let portrait = build_home_combo_swipe_steps(0);
-        assert_eq!(portrait[0], (false, 32768, 32768, 8));
-        assert_eq!(portrait[1], (true, 32768, 65535, 16));
-        assert_eq!(portrait[7], (true, 32768, 18000, 8));
-        assert_eq!(portrait[8], (false, 32768, 18000, 0));
+        assert_eq!(portrait[0], (false, 32768, 65535, 4));
+        assert_eq!(portrait[1], (true, 32768, 65535, 8));
+        assert_eq!(portrait[5], (true, 32768, 63000, 8));
+        assert_eq!(portrait[9], (true, 32768, 20000, 8));
+        assert_eq!(portrait[10], (false, 32768, 20000, 0));
 
         let landscape = build_home_combo_swipe_steps(90);
         assert_ne!(landscape[1], portrait[1]);
-        assert_eq!(landscape[1].3, 16);
+        assert_eq!(landscape[1].3, 8);
     }
 }

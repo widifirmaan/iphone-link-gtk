@@ -71,6 +71,14 @@ new_backend = 'export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"'
 if old_backend not in contents and new_backend not in contents:
     raise SystemExit("Unsupported linuxdeploy GTK plugin GDK_BACKEND implementation")
 contents = contents.replace(old_backend, new_backend, 1)
+old_theme_default = 'APPIMAGE_GTK_THEME="${APPIMAGE_GTK_THEME:-"Adwaita:$GTK_THEME_VARIANT"}" # Allow user to override theme (discouraged)'
+new_theme_default = 'APPIMAGE_GTK_THEME="${APPIMAGE_GTK_THEME:-}"'
+old_theme_export = 'export GTK_THEME="$APPIMAGE_GTK_THEME" # Custom themes are broken'
+new_theme_export = 'if [ -n "${APPIMAGE_GTK_THEME:-}" ]; then export GTK_THEME="$APPIMAGE_GTK_THEME"; fi'
+if old_theme_default in contents:
+    contents = contents.replace(old_theme_default, new_theme_default, 1)
+if old_theme_export in contents:
+    contents = contents.replace(old_theme_export, new_theme_export, 1)
 plugin.write_text(contents)
 PY
 chmod +x "$GTK_PLUGIN_COPY"
