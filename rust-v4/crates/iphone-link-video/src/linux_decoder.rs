@@ -64,7 +64,7 @@ pub fn recycle_pooled_buffer(pool: &FrameBufferPool, mut buf: Vec<u8>) {
     }
 }
 
-fn take_pooled_buffer(pool: Option<&FrameBufferPool>, needed: usize) -> Vec<u8> {
+pub fn take_pooled_buffer(pool: Option<&FrameBufferPool>, needed: usize) -> Vec<u8> {
     if let Some(pool) = pool {
         if let Ok(mut guard) = pool.lock() {
             if let Some(idx) = guard.iter().position(|b| b.capacity() >= needed) {

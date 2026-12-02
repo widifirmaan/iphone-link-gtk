@@ -14,6 +14,7 @@ use iphone_link_video::linux_decoder::{
     recycle_pooled_buffer,
 };
 
+mod device_manager;
 mod diagnostics;
 mod gnome51_ui;
 #[allow(dead_code)]
@@ -492,7 +493,17 @@ fn build_ui(app: &adw::Application) {
     let devices_group = adw::PreferencesGroup::builder()
         .title("Connected Devices")
         .build();
+    let add_device_btn = gtk::Button::new();
+    let add_device_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    add_device_box.append(&gtk::Image::from_icon_name("list-add-symbolic"));
+    let add_device_lbl = gtk::Label::new(Some("Add Device"));
+    add_device_box.append(&add_device_lbl);
+    add_device_btn.set_child(Some(&add_device_box));
+    add_device_btn.add_css_class("flat");
+    add_device_btn.set_tooltip_text(Some("Guided wizard to connect or pair a new iPhone"));
+    devices_group.set_header_suffix(Some(&add_device_btn));
     devices_group.add(&discovery_stack);
+    let wizard_hub = device_manager::DeviceWizardHub::new();
 
     let quick_connect_group = adw::PreferencesGroup::builder()
         .title(escape_adw("Wireless Setup"))
@@ -1318,6 +1329,8 @@ fn build_ui(app: &adw::Application) {
         let landscape_btn = landscape_btn.clone();
         let status_page = status_page.clone();
         let devices_group = devices_group.clone();
+        let add_device_btn = add_device_btn.clone();
+        let add_device_lbl = add_device_lbl.clone();
         let quick_connect_group = quick_connect_group.clone();
         let wifi_tools_row = wifi_tools_row.clone();
         let stop_mirror = stop_mirror.clone();
@@ -1455,6 +1468,8 @@ fn build_ui(app: &adw::Application) {
 
             if en {
                 devices_group.set_title(&escape_adw("Connected Devices"));
+                add_device_lbl.set_label("Add Device");
+                add_device_btn.set_tooltip_text(Some("Guided wizard to connect or pair a new iPhone"));
                 quick_connect_group.set_title(&escape_adw("Wireless Setup"));
                 wifi_tools_row.set_title(&escape_adw("Wi-Fi Pairing"));
                 wifi_tools_row.set_subtitle(&escape_adw("Probe LAN or pair via USB"));
@@ -1547,6 +1562,8 @@ fn build_ui(app: &adw::Application) {
                 open_release_btn.set_label("Download AppImage");
             } else {
                 devices_group.set_title(&escape_adw("Perangkat Terhubung"));
+                add_device_lbl.set_label("Tambah");
+                add_device_btn.set_tooltip_text(Some("Panduan langkah demi langkah tambah iPhone baru"));
                 quick_connect_group.set_title(&escape_adw("Pengaturan Nirkabel"));
                 wifi_tools_row.set_title(&escape_adw("Pairing Wi-Fi"));
                 wifi_tools_row.set_subtitle(&escape_adw("Pindai LAN atau pasangkan via USB"));
@@ -2574,8 +2591,66 @@ fn build_ui(app: &adw::Application) {
         paste_pc_flag.clone(),
     );
 
+    let dispatch_wizard_start: Rc<dyn Fn(String, bool, Option<String>)> = {
+        let start_commands = mirror_commands_tx.clone();
+        let start_status = mirror_status.clone();
+        let sel_udid = selected_udid.clone();
+        let settings = app_settings.clone();
+        let persist = persist_settings.clone();
+        Rc::new(move |udid: String, use_wifi: bool, wifi_ip: Option<String>| {
+            *sel_udid.borrow_mut() = udid.clone();
+            settings.borrow_mut().last_selected_udid = udid.clone();
+            persist();
+            start_status.set_label(if use_wifi {
+                "Connecting over Wi-Fi..."
+            } else {
+                "Starting USB mirroring..."
+            });
+            let cmd = if use_wifi {
+                MirrorCommand::StartWifi(udid, wifi_ip)
+            } else {
+                MirrorCommand::StartUsb(udid)
+            };
+            if start_commands.send(cmd).is_err() {
+                start_status.set_label("Mirroring controller unavailable.");
+            }
+        })
+    };
+
+    add_device_btn.connect_clicked({
+        let parent = window.clone();
+        let hub = wizard_hub.clone();
+        let lang = lang_en_flag.clone();
+        let scan_tx = scan_commands_tx.clone();
+        let mirror_tx = mirror_commands_tx.clone();
+        let status = mirror_status.clone();
+        let start_fn = dispatch_wizard_start.clone();
+        move |_| {
+            let actions = device_manager::WizardActions {
+                on_refresh: {
+                    let stx = scan_tx.clone();
+                    Rc::new(move || {
+                        let _ = stx.send(ScanCommand::Refresh);
+                    })
+                },
+                on_setup_wifi: {
+                    let mtx = mirror_tx.clone();
+                    let st = status.clone();
+                    Rc::new(move |udid| {
+                        st.set_label("Configuring Wi-Fi pairing over USB. Keep iPhone unlocked...");
+                        let _ = mtx.send(MirrorCommand::SetUpWifi(udid));
+                    })
+                },
+                on_start_mirror: start_fn.clone(),
+            };
+            device_manager::open_add_device_wizard(&parent, &hub, lang.get(), actions);
+        }
+    });
+
     attach_scan_updates(
         scan_updates_rx,
+        window.clone(),
+        wizard_hub.clone(),
         discovery_stack,
         status_page.clone(),
         device_list,
@@ -2587,6 +2662,7 @@ fn build_ui(app: &adw::Application) {
         live_telemetry_pill.clone(),
         mirror_active_flag.clone(),
         mirror_commands_tx.clone(),
+        scan_commands_tx.clone(),
         selected_udid.clone(),
         active_transport.clone(),
         app_settings.clone(),
@@ -3527,8 +3603,51 @@ fn evaluate_auto_mirror_prereq(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_mirror_for_device(
+    udid: &str,
+    ios_version: &str,
+    wifi_ip: Option<String>,
+    use_usb: bool,
+    start_commands: &Sender<MirrorCommand>,
+    start_status: &gtk::Label,
+    banner: &gtk::Box,
+    banner_label: &gtk::Label,
+    selected_udid: &Rc<RefCell<String>>,
+    app_settings: &Rc<RefCell<LinuxSettings>>,
+    persist_settings: &Rc<dyn Fn()>,
+    lang_en: bool,
+) {
+    *selected_udid.borrow_mut() = udid.to_string();
+    app_settings.borrow_mut().last_selected_udid = udid.to_string();
+    (persist_settings)();
+    let codec_support = iphone_link_video::linux_decoder::probe_codec_support();
+    if let Some(decision_msg) = evaluate_auto_mirror_prereq(ios_version, &codec_support, lang_en) {
+        banner_label.set_label(&decision_msg);
+        banner.set_visible(true);
+        start_status.set_label(&decision_msg);
+        return;
+    }
+    banner.set_visible(false);
+    start_status.set_label(if use_usb {
+        "Starting USB mirroring..."
+    } else {
+        "Connecting over Wi-Fi..."
+    });
+    let cmd = if use_usb {
+        MirrorCommand::StartUsb(udid.to_string())
+    } else {
+        MirrorCommand::StartWifi(udid.to_string(), wifi_ip)
+    };
+    if start_commands.send(cmd).is_err() {
+        start_status.set_label("Mirroring controller unavailable.");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attach_scan_updates(
     updates: Receiver<Result<(Vec<DeviceSummary>, Option<String>), String>>,
+    window: adw::ApplicationWindow,
+    wizard_hub: device_manager::DeviceWizardHub,
     stack: gtk::Stack,
     status_page: adw::StatusPage,
     list: gtk::ListBox,
@@ -3540,6 +3659,7 @@ fn attach_scan_updates(
     telemetry_pill: gtk::Label,
     mirror_active: Rc<Cell<bool>>,
     mirror_commands: Sender<MirrorCommand>,
+    scan_commands: Sender<ScanCommand>,
     selected_udid: Rc<RefCell<String>>,
     active_transport: Rc<RefCell<String>>,
     app_settings: Rc<RefCell<LinuxSettings>>,
@@ -3555,6 +3675,7 @@ fn attach_scan_updates(
             let en = lang_en.get();
             match update {
                 Ok((devices, Some(usbmux_err))) if devices.is_empty() => {
+                    wizard_hub.update_devices(Vec::new());
                     if !mirror_active.get() {
                         sidebar_dot.remove_css_class("online");
                         sidebar_dot.remove_css_class("streaming");
@@ -3582,6 +3703,7 @@ fn attach_scan_updates(
                     });
                 }
                 Ok((devices, _)) if devices.is_empty() => {
+                    wizard_hub.update_devices(Vec::new());
                     if !mirror_active.get() {
                         sidebar_dot.remove_css_class("online");
                         sidebar_dot.remove_css_class("streaming");
@@ -3606,6 +3728,21 @@ fn attach_scan_updates(
                     });
                 }
                 Ok((devices, usbmux_err)) => {
+                    let wizard_items: Vec<device_manager::WizardDeviceInfo> = devices
+                        .iter()
+                        .map(|d| device_manager::WizardDeviceInfo {
+                            udid: d.udid.clone(),
+                            name: d.name.clone(),
+                            model: d.model.clone(),
+                            ios_version: d.ios_version.clone(),
+                            connection: d.connection,
+                            paired: d.paired,
+                            wifi_ip: d.wifi_ip.clone(),
+                            wifi_paired: d.wifi_paired,
+                            wifi_reachable: d.wifi_reachable,
+                        })
+                        .collect();
+                    wizard_hub.update_devices(wizard_items);
                     while let Some(row) = list.first_child() {
                         list.remove(&row);
                     }
@@ -3678,56 +3815,237 @@ fn attach_scan_updates(
                             let persist = persist_settings.clone();
                             let lang = lang_en.clone();
                             move |_| {
-                                *sel_udid.borrow_mut() = udid.clone();
-                                settings.borrow_mut().last_selected_udid = udid.clone();
-                                persist();
-                                let codec_support = iphone_link_video::linux_decoder::probe_codec_support();
-                                if let Some(decision_msg) =
-                                    evaluate_auto_mirror_prereq(&ios_version, &codec_support, lang.get())
-                                {
-                                    banner_label.set_label(&decision_msg);
-                                    banner.set_visible(true);
-                                    start_status.set_label(&decision_msg);
-                                    return;
-                                }
-                                banner.set_visible(false);
-                                start_status.set_label(if is_usb {
-                                    "Starting USB mirroring..."
-                                } else {
-                                    "Connecting over Wi-Fi..."
-                                });
-                                let cmd = if is_usb {
-                                    MirrorCommand::StartUsb(udid.clone())
-                                } else {
-                                    MirrorCommand::StartWifi(udid.clone(), wifi_ip.clone())
-                                };
-                                if start_commands.send(cmd).is_err() {
-                                    start_status.set_label("Mirroring controller unavailable.");
-                                }
+                                dispatch_mirror_for_device(
+                                    &udid,
+                                    &ios_version,
+                                    wifi_ip.clone(),
+                                    is_usb,
+                                    &start_commands,
+                                    &start_status,
+                                    &banner,
+                                    &banner_label,
+                                    &sel_udid,
+                                    &settings,
+                                    &persist,
+                                    lang.get(),
+                                );
                             }
                         });
                         row.add_suffix(&start);
 
-                        if device.connection == "USB" && device.paired {
-                            let setup_wifi = gtk::Button::with_label(if device.wifi_paired {
-                                "Refresh Wi-Fi"
+                        let row_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                        row_menu_box.set_margin_top(6);
+                        row_menu_box.set_margin_bottom(6);
+                        row_menu_box.set_margin_start(6);
+                        row_menu_box.set_margin_end(6);
+                        row_menu_box.set_width_request(195);
+                        let row_popover = gtk::Popover::new();
+                        row_popover.set_child(Some(&row_menu_box));
+                        let row_menu_btn = gtk::MenuButton::builder()
+                            .icon_name("view-more-symbolic")
+                            .css_classes(["flat"])
+                            .popover(&row_popover)
+                            .valign(gtk::Align::Center)
+                            .tooltip_text(device_manager::tr(en, "Device actions", "Aksi perangkat"))
+                            .build();
+
+                        let make_menu_item = |label: &str, sensitive: bool, destructive: bool| {
+                            let b = gtk::Button::with_label(label);
+                            b.add_css_class("flat");
+                            b.set_halign(gtk::Align::Fill);
+                            if let Some(child) = b.child().and_then(|c| c.downcast::<gtk::Label>().ok())
+                            {
+                                child.set_xalign(0.0);
+                            }
+                            if destructive {
+                                b.add_css_class("destructive-action");
+                            }
+                            b.set_sensitive(sensitive);
+                            b
+                        };
+
+                        let usb_opt_btn = make_menu_item(
+                            device_manager::tr(en, "Mirror via USB", "Mirror lewat USB"),
+                            device.connection == "USB" && device.paired,
+                            false,
+                        );
+                        usb_opt_btn.connect_clicked({
+                            let pop = row_popover.clone();
+                            let start_commands = mirror_commands.clone();
+                            let start_status = mirror_status.clone();
+                            let banner = anti_blank_banner.clone();
+                            let banner_label = anti_blank_label.clone();
+                            let udid = device.udid.clone();
+                            let ios_version = device.ios_version.clone();
+                            let sel_udid = selected_udid.clone();
+                            let settings = app_settings.clone();
+                            let persist = persist_settings.clone();
+                            let lang = lang_en.clone();
+                            move |_| {
+                                pop.popdown();
+                                dispatch_mirror_for_device(
+                                    &udid,
+                                    &ios_version,
+                                    None,
+                                    true,
+                                    &start_commands,
+                                    &start_status,
+                                    &banner,
+                                    &banner_label,
+                                    &sel_udid,
+                                    &settings,
+                                    &persist,
+                                    lang.get(),
+                                );
+                            }
+                        });
+                        row_menu_box.append(&usb_opt_btn);
+
+                        let wifi_opt_btn = make_menu_item(
+                            device_manager::tr(en, "Mirror via Wi-Fi", "Mirror lewat Wi-Fi"),
+                            device.wifi_paired && device.paired,
+                            false,
+                        );
+                        wifi_opt_btn.connect_clicked({
+                            let pop = row_popover.clone();
+                            let start_commands = mirror_commands.clone();
+                            let start_status = mirror_status.clone();
+                            let banner = anti_blank_banner.clone();
+                            let banner_label = anti_blank_label.clone();
+                            let udid = device.udid.clone();
+                            let ios_version = device.ios_version.clone();
+                            let wifi_ip = device.wifi_ip.clone();
+                            let sel_udid = selected_udid.clone();
+                            let settings = app_settings.clone();
+                            let persist = persist_settings.clone();
+                            let lang = lang_en.clone();
+                            move |_| {
+                                pop.popdown();
+                                dispatch_mirror_for_device(
+                                    &udid,
+                                    &ios_version,
+                                    wifi_ip.clone(),
+                                    false,
+                                    &start_commands,
+                                    &start_status,
+                                    &banner,
+                                    &banner_label,
+                                    &sel_udid,
+                                    &settings,
+                                    &persist,
+                                    lang.get(),
+                                );
+                            }
+                        });
+                        row_menu_box.append(&wifi_opt_btn);
+
+                        let setup_wifi_item = make_menu_item(
+                            if device.wifi_paired {
+                                device_manager::tr(en, "Refresh Wi-Fi (USB)", "Perbarui Wi-Fi (USB)")
                             } else {
-                                "Set up Wi-Fi"
-                            });
-                            setup_wifi.set_valign(gtk::Align::Center);
-                            setup_wifi.connect_clicked({
-                                let setup_commands = mirror_commands.clone();
-                                let setup_status = mirror_status.clone();
-                                let udid = device.udid.clone();
-                                move |_| {
-                                    setup_status.set_label(
-                                        "Configuring Wi-Fi pairing over USB. Keep iPhone unlocked.",
-                                    );
-                                    let _ = setup_commands.send(MirrorCommand::SetUpWifi(udid.clone()));
-                                }
-                            });
-                            row.add_suffix(&setup_wifi);
+                                device_manager::tr(en, "Set up Wi-Fi (USB)", "Atur Wi-Fi (USB)")
+                            },
+                            device.connection == "USB" && device.paired,
+                            false,
+                        );
+                        setup_wifi_item.connect_clicked({
+                            let pop = row_popover.clone();
+                            let setup_commands = mirror_commands.clone();
+                            let setup_status = mirror_status.clone();
+                            let udid = device.udid.clone();
+                            move |_| {
+                                pop.popdown();
+                                setup_status.set_label(
+                                    "Configuring Wi-Fi pairing over USB. Keep iPhone unlocked.",
+                                );
+                                let _ = setup_commands.send(MirrorCommand::SetUpWifi(udid.clone()));
+                            }
+                        });
+                        row_menu_box.append(&setup_wifi_item);
+
+                        row_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+                        let forget_item = make_menu_item(
+                            device_manager::tr(en, "Forget Device...", "Hapus Perangkat..."),
+                            device.wifi_paired || device.wifi_ip.is_some(),
+                            true,
+                        );
+                        if !device.wifi_paired && device.wifi_ip.is_none() {
+                            forget_item.set_tooltip_text(Some(device_manager::tr(
+                                en,
+                                "Only saved Wi-Fi devices can be removed here; revoke USB Trust on iPhone Settings.",
+                                "Hanya perangkat Wi-Fi tersimpan yang bisa dihapus di sini; cabut Trust USB dari Pengaturan iPhone.",
+                            )));
                         }
+                        let wizard_info = device_manager::WizardDeviceInfo {
+                            udid: device.udid.clone(),
+                            name: device.name.clone(),
+                            model: device.model.clone(),
+                            ios_version: device.ios_version.clone(),
+                            connection: device.connection,
+                            paired: device.paired,
+                            wifi_ip: device.wifi_ip.clone(),
+                            wifi_paired: device.wifi_paired,
+                            wifi_reachable: device.wifi_reachable,
+                        };
+                        forget_item.connect_clicked({
+                            let pop = row_popover.clone();
+                            let parent = window.clone();
+                            let status = mirror_status.clone();
+                            let msg = message.clone();
+                            let sel_udid = selected_udid.clone();
+                            let settings = app_settings.clone();
+                            let persist = persist_settings.clone();
+                            let scan_tx = scan_commands.clone();
+                            let lang = lang_en.clone();
+                            move |_| {
+                                pop.popdown();
+                                let confirm_cb: Rc<dyn Fn(String)> = {
+                                    let status = status.clone();
+                                    let msg = msg.clone();
+                                    let sel_udid = sel_udid.clone();
+                                    let settings = settings.clone();
+                                    let persist = persist.clone();
+                                    let scan_tx = scan_tx.clone();
+                                    let en_now = lang.get();
+                                    Rc::new(move |udid_to_forget: String| {
+                                        match iphone_link_apple::wifi::forget_device(&udid_to_forget) {
+                                            Ok(_) => {
+                                                if *sel_udid.borrow() == udid_to_forget {
+                                                    sel_udid.borrow_mut().clear();
+                                                }
+                                                if settings.borrow().last_selected_udid
+                                                    == udid_to_forget
+                                                {
+                                                    settings.borrow_mut().last_selected_udid.clear();
+                                                    persist();
+                                                }
+                                                let ok_msg = device_manager::tr(
+                                                    en_now,
+                                                    "Saved device pairing removed.",
+                                                    "Pairing perangkat tersimpan berhasil dihapus.",
+                                                );
+                                                status.set_label(ok_msg);
+                                                msg.set_label(ok_msg);
+                                                let _ = scan_tx.send(ScanCommand::Refresh);
+                                            }
+                                            Err(err) => {
+                                                status.set_label(&err);
+                                                msg.set_label(&err);
+                                            }
+                                        }
+                                    })
+                                };
+                                device_manager::confirm_forget_device(
+                                    &parent,
+                                    &wizard_info,
+                                    lang.get(),
+                                    confirm_cb,
+                                );
+                            }
+                        });
+                        row_menu_box.append(&forget_item);
+                        row.add_suffix(&row_menu_btn);
                         list.append(&row);
                     }
                     stack.set_visible_child_name("devices");
@@ -4309,9 +4627,15 @@ fn attach_mirror_updates(
                 (s.crop_top, s.crop_bottom, s.crop_left, s.crop_right)
             };
             let rendered =
-                if let Some(transformed) =
-                    video_stage::transform_bgra_frame(&frame, ct, cb, cl, cr, rot_deg)
-                {
+                if let Some(transformed) = video_stage::transform_bgra_frame_with_pool(
+                    &frame,
+                    ct,
+                    cb,
+                    cl,
+                    cr,
+                    rot_deg,
+                    Some(&frame_pool),
+                ) {
                     recycle_pooled_buffer(&frame_pool, frame.bgra);
                     transformed
                 } else {
@@ -5358,5 +5682,84 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "restore err");
         assert!(*lock_after_err.borrow());
+    }
+
+    #[test]
+    fn forget_device_removes_pairing_record_and_wifi_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "iphone_link_forget_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let pairing_dir = dir.join("pairing");
+        let state_path = dir.join("wifi_state.json");
+        std::fs::create_dir_all(&pairing_dir).unwrap();
+
+        let prev_p = std::env::var_os("IPHONE_LINK_PAIRING_DIR");
+        let prev_s = std::env::var_os("IPHONE_LINK_WIFI_STATE_PATH");
+        unsafe {
+            std::env::set_var("IPHONE_LINK_PAIRING_DIR", &pairing_dir);
+            std::env::set_var("IPHONE_LINK_WIFI_STATE_PATH", &state_path);
+        }
+
+        let target_udid = "00008140-TESTDEVICE01";
+        let other_udid = "00008140-TESTDEVICE02";
+        iphone_link_apple::wifi::save_remote_record(
+            target_udid,
+            &[1u8; 16],
+            &[2u8; 32],
+            &[3u8; 32],
+        )
+        .unwrap();
+        iphone_link_apple::wifi::save_remote_record(
+            other_udid,
+            &[4u8; 16],
+            &[5u8; 32],
+            &[6u8; 32],
+        )
+        .unwrap();
+        iphone_link_apple::wifi::update_device_wifi_state(
+            target_udid,
+            Some(true),
+            Some("192.168.1.50"),
+            false,
+            None,
+            Some("Old iPhone"),
+            true,
+            true,
+            None,
+        );
+        iphone_link_apple::wifi::update_device_wifi_state(
+            other_udid,
+            Some(true),
+            Some("192.168.1.51"),
+            false,
+            None,
+            Some("Active iPhone"),
+            true,
+            true,
+            None,
+        );
+
+        let removed = iphone_link_apple::wifi::forget_device(target_udid).unwrap();
+        assert!(removed);
+        assert!(!iphone_link_apple::wifi::has_remote_record(target_udid));
+        assert!(iphone_link_apple::wifi::has_remote_record(other_udid));
+        let state = iphone_link_apple::wifi::load_wifi_state_value();
+        let devs = state.get("devices").and_then(|v| v.as_object()).unwrap();
+        assert!(!devs.contains_key(target_udid));
+        assert!(devs.contains_key(other_udid));
+
+        unsafe {
+            match prev_p {
+                Some(v) => std::env::set_var("IPHONE_LINK_PAIRING_DIR", v),
+                None => std::env::remove_var("IPHONE_LINK_PAIRING_DIR"),
+            }
+            match prev_s {
+                Some(v) => std::env::set_var("IPHONE_LINK_WIFI_STATE_PATH", v),
+                None => std::env::remove_var("IPHONE_LINK_WIFI_STATE_PATH"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

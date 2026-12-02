@@ -1,7 +1,8 @@
-use iphone_link_video::linux_decoder::DecodedVideoFrame;
+use iphone_link_video::linux_decoder::{take_pooled_buffer, DecodedVideoFrame, FrameBufferPool};
 
 /// Crops and rotates a decoded BGRA frame to match Windows `DCompPresenter` geometry.
 /// Returns `None` if no crop or rotation is needed so callers can upload zero-copy.
+#[cfg(test)]
 pub fn transform_bgra_frame(
     frame: &DecodedVideoFrame,
     crop_top: u32,
@@ -9,6 +10,28 @@ pub fn transform_bgra_frame(
     crop_left: u32,
     crop_right: u32,
     rotation_deg: u16,
+) -> Option<DecodedVideoFrame> {
+    transform_bgra_frame_with_pool(
+        frame,
+        crop_top,
+        crop_bottom,
+        crop_left,
+        crop_right,
+        rotation_deg,
+        None,
+    )
+}
+
+/// Pooled variant of [`transform_bgra_frame`] that reuses already-paged BGRA memory from
+/// `FrameBufferPool` and rotates in 16x16 cache-friendly tiles to minimize CPU cache misses.
+pub fn transform_bgra_frame_with_pool(
+    frame: &DecodedVideoFrame,
+    crop_top: u32,
+    crop_bottom: u32,
+    crop_left: u32,
+    crop_right: u32,
+    rotation_deg: u16,
+    pool: Option<&FrameBufferPool>,
 ) -> Option<DecodedVideoFrame> {
     let rot = rotation_deg % 360;
     let has_crop = crop_top > 0 || crop_bottom > 0 || crop_left > 0 || crop_right > 0;
@@ -52,7 +75,9 @@ pub fn transform_bgra_frame(
     let out_w = x_end - x_start;
     let out_h = y_end - y_start;
     let out_stride = out_w * 4;
-    let mut out = vec![0u8; out_stride * out_h];
+    let needed = out_stride * out_h;
+    let mut out = take_pooled_buffer(pool, needed);
+    out.resize(needed, 0);
     let src = &frame.bgra;
     let src_stride = frame.stride;
 
@@ -65,20 +90,27 @@ pub fn transform_bgra_frame(
                 .copy_from_slice(&src[src_off..src_off + out_stride]);
         }
     } else {
-        for dy in 0..out_h {
-            let ry = y_start + dy;
-            let dst_row_off = dy * out_stride;
-            for dx in 0..out_w {
-                let rx = x_start + dx;
-                let (sx, sy) = match rot {
-                    90 => (ry, src_h - 1 - rx),
-                    180 => (src_w - 1 - rx, src_h - 1 - ry),
-                    270 => (src_w - 1 - ry, rx),
-                    _ => (rx, ry),
-                };
-                let src_off = sy * src_stride + sx * 4;
-                let dst_off = dst_row_off + dx * 4;
-                out[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+        const TILE: usize = 16;
+        for by in (0..out_h).step_by(TILE) {
+            let y_max = (by + TILE).min(out_h);
+            for bx in (0..out_w).step_by(TILE) {
+                let x_max = (bx + TILE).min(out_w);
+                for dy in by..y_max {
+                    let ry = y_start + dy;
+                    let dst_row_off = dy * out_stride;
+                    for dx in bx..x_max {
+                        let rx = x_start + dx;
+                        let (sx, sy) = match rot {
+                            90 => (ry, src_h - 1 - rx),
+                            180 => (src_w - 1 - rx, src_h - 1 - ry),
+                            270 => (src_w - 1 - ry, rx),
+                            _ => (rx, ry),
+                        };
+                        let src_off = sy * src_stride + sx * 4;
+                        let dst_off = dst_row_off + dx * 4;
+                        out[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+                    }
+                }
             }
         }
     }

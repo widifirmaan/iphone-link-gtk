@@ -1,0 +1,553 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::gio;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WizardDeviceInfo {
+    pub udid: String,
+    pub name: String,
+    pub model: String,
+    pub ios_version: String,
+    pub connection: &'static str,
+    pub paired: bool,
+    pub wifi_ip: Option<String>,
+    pub wifi_paired: bool,
+    pub wifi_reachable: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct DeviceWizardHub {
+    devices: Rc<RefCell<Vec<WizardDeviceInfo>>>,
+    listeners: Rc<RefCell<Vec<(u64, Rc<dyn Fn(&[WizardDeviceInfo])>)>>>,
+    next_id: Rc<Cell<u64>>,
+}
+
+impl DeviceWizardHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_devices(&self, next: Vec<WizardDeviceInfo>) {
+        *self.devices.borrow_mut() = next;
+        let current = self.devices.borrow();
+        let active_listeners: Vec<_> = self
+            .listeners
+            .borrow()
+            .iter()
+            .map(|(_, cb)| cb.clone())
+            .collect();
+        for cb in active_listeners {
+            cb(&current);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<WizardDeviceInfo> {
+        self.devices.borrow().clone()
+    }
+
+    fn subscribe(&self, cb: Rc<dyn Fn(&[WizardDeviceInfo])>) -> u64 {
+        let id = self.next_id.get().wrapping_add(1);
+        self.next_id.set(id);
+        self.listeners.borrow_mut().push((id, cb));
+        id
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        self.listeners.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+    }
+}
+
+#[inline]
+pub fn tr<'a>(en: bool, en_text: &'a str, id_text: &'a str) -> &'a str {
+    if en {
+        en_text
+    } else {
+        id_text
+    }
+}
+
+pub fn confirm_forget_device(
+    parent: &adw::ApplicationWindow,
+    device: &WizardDeviceInfo,
+    en: bool,
+    on_confirm: Rc<dyn Fn(String)>,
+) {
+    let label = if device.name.trim().is_empty() {
+        device.udid.chars().take(8).collect::<String>()
+    } else {
+        device.name.clone()
+    };
+    let short_udid: String = device.udid.chars().take(8).collect();
+    let heading = if en {
+        format!("Forget \"{label}\"?")
+    } else {
+        format!("Hapus \"{label}\"?")
+    };
+    let body = if en {
+        format!(
+            "Removes saved Wi-Fi RemotePairing credentials and cached state for {label} ({short_udid}). You can pair it again anytime via USB.\n\nIf this iPhone is currently plugged in over USB, iOS Trust remains managed on the iPhone."
+        )
+    } else {
+        format!(
+            "Menghapus kredensial Wi-Fi RemotePairing dan cache tersimpan untuk {label} ({short_udid}). Anda dapat memasangkannya lagi kapan saja via USB.\n\nJika iPhone masih tercolok lewat USB, status Trust tetap diatur langsung di iPhone."
+        )
+    };
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_response("cancel", tr(en, "Cancel", "Batal"));
+    dialog.add_response("forget", tr(en, "Forget Device", "Hapus Perangkat"));
+    dialog.set_response_appearance("forget", adw::ResponseAppearance::Destructive);
+
+    let udid = device.udid.clone();
+    dialog.choose(Some(parent), None::<&gio::Cancellable>, move |response| {
+        if response == "forget" {
+            on_confirm(udid.clone());
+        }
+    });
+}
+
+#[derive(Clone)]
+pub struct WizardActions {
+    pub on_refresh: Rc<dyn Fn()>,
+    pub on_setup_wifi: Rc<dyn Fn(String)>,
+    pub on_start_mirror: Rc<dyn Fn(String, bool, Option<String>)>,
+}
+
+pub fn open_add_device_wizard(
+    parent: &adw::ApplicationWindow,
+    hub: &DeviceWizardHub,
+    en: bool,
+    actions: WizardActions,
+) {
+    let win = adw::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .default_width(460)
+        .default_height(480)
+        .resizable(false)
+        .title(tr(en, "Add iPhone", "Tambah iPhone"))
+        .build();
+
+    let header_title = adw::WindowTitle::new(
+        tr(en, "Add iPhone", "Tambah iPhone"),
+        tr(en, "Step 1 of 3 · Connect USB", "Langkah 1 dari 3 · Hubungkan USB"),
+    );
+    let back_btn = gtk::Button::from_icon_name("go-previous-symbolic");
+    back_btn.set_tooltip_text(Some(tr(en, "Previous step", "Langkah sebelumnya")));
+    back_btn.set_visible(false);
+
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&header_title));
+    header.pack_start(&back_btn);
+
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
+    stack.set_transition_duration(180);
+    stack.set_vexpand(true);
+
+    // Step 1: Connect USB & Trust
+    let usb_page = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    usb_page.set_margin_top(16);
+    usb_page.set_margin_bottom(16);
+    usb_page.set_margin_start(18);
+    usb_page.set_margin_end(18);
+
+    let usb_guide = adw::PreferencesGroup::builder()
+        .title(tr(en, "1. Connect & Trust via USB", "1. Hubungkan & Trust via USB"))
+        .description(tr(
+            en,
+            "First-time pairing requires a USB cable so iOS can exchange cryptographic keys safely.",
+            "Pemasangan awal memerlukan kabel USB agar iOS dapat bertukar kunci secara aman.",
+        ))
+        .build();
+    let step_a = adw::ActionRow::builder()
+        .title(tr(en, "Plug in USB cable", "Colokkan kabel USB"))
+        .subtitle(tr(
+            en,
+            "Connect your iPhone directly to this PC and unlock its screen",
+            "Sambungkan iPhone langsung ke PC dan buka kunci layarnya",
+        ))
+        .build();
+    step_a.add_prefix(&gtk::Image::from_icon_name("drive-removable-media-symbolic"));
+    let step_b = adw::ActionRow::builder()
+        .title(tr(en, "Approve Trust prompt", "Setujui dialog Trust"))
+        .subtitle(tr(
+            en,
+            "Tap \"Trust This Computer\" on the iPhone and enter your passcode",
+            "Ketuk \"Percayai Komputer Ini\" di iPhone lalu masukkan kode sandi",
+        ))
+        .build();
+    step_b.add_prefix(&gtk::Image::from_icon_name("dialog-password-symbolic"));
+    usb_guide.add(&step_a);
+    usb_guide.add(&step_b);
+
+    let usb_status_group = adw::PreferencesGroup::builder()
+        .title(tr(en, "Detection Status", "Status Deteksi"))
+        .build();
+    let usb_status_row = adw::ActionRow::builder()
+        .title(tr(en, "Waiting for USB iPhone...", "Menunggu iPhone USB..."))
+        .subtitle(tr(
+            en,
+            "Plug in your device and unlock it",
+            "Sambungkan perangkat dan buka kuncinya",
+        ))
+        .build();
+    let usb_status_icon = gtk::Image::from_icon_name("network-offline-symbolic");
+    usb_status_row.add_prefix(&usb_status_icon);
+    usb_status_group.add(&usb_status_row);
+
+    let usb_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    usb_spacer.set_vexpand(true);
+
+    let usb_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    usb_actions.set_halign(gtk::Align::End);
+    let usb_refresh_btn = gtk::Button::with_label(tr(en, "Check USB", "Periksa USB"));
+    let usb_next_btn = gtk::Button::with_label(tr(en, "Continue", "Lanjutkan"));
+    usb_next_btn.add_css_class("suggested-action");
+    usb_next_btn.set_sensitive(false);
+    usb_actions.append(&usb_refresh_btn);
+    usb_actions.append(&usb_next_btn);
+
+    usb_page.append(&usb_guide);
+    usb_page.append(&usb_status_group);
+    usb_page.append(&usb_spacer);
+    usb_page.append(&usb_actions);
+
+    // Step 2: Optional Wi-Fi RemotePairing
+    let wifi_page = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    wifi_page.set_margin_top(16);
+    wifi_page.set_margin_bottom(16);
+    wifi_page.set_margin_start(18);
+    wifi_page.set_margin_end(18);
+
+    let wifi_group = adw::PreferencesGroup::builder()
+        .title(tr(
+            en,
+            "2. Enable Wireless Wi-Fi Mirroring",
+            "2. Aktifkan Mirroring Wi-Fi Nirkabel",
+        ))
+        .description(tr(
+            en,
+            "Save RemotePairing keys over USB so you can mirror wirelessly later on the same Wi-Fi network.",
+            "Simpan kunci RemotePairing lewat USB agar nanti bisa mirror tanpa kabel di jaringan Wi-Fi yang sama.",
+        ))
+        .build();
+    let wifi_status_row = adw::ActionRow::builder()
+        .title(tr(en, "Wi-Fi Pairing", "Pairing Wi-Fi"))
+        .subtitle(tr(en, "Not configured yet", "Belum dikonfigurasi"))
+        .build();
+    let wifi_status_icon = gtk::Image::from_icon_name("network-wireless-symbolic");
+    wifi_status_row.add_prefix(&wifi_status_icon);
+    let wifi_spinner = adw::Spinner::new();
+    wifi_spinner.set_visible(false);
+    wifi_status_row.add_suffix(&wifi_spinner);
+    wifi_group.add(&wifi_status_row);
+
+    let wifi_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    wifi_spacer.set_vexpand(true);
+
+    let wifi_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    wifi_actions.set_halign(gtk::Align::End);
+    let wifi_pair_btn = gtk::Button::with_label(tr(en, "Pair Wi-Fi over USB", "Pasangkan Wi-Fi"));
+    wifi_pair_btn.add_css_class("suggested-action");
+    let wifi_skip_btn = gtk::Button::with_label(tr(en, "Skip", "Lewati"));
+    wifi_actions.append(&wifi_skip_btn);
+    wifi_actions.append(&wifi_pair_btn);
+
+    wifi_page.append(&wifi_group);
+    wifi_page.append(&wifi_spacer);
+    wifi_page.append(&wifi_actions);
+
+    // Step 3: Summary & Start
+    let done_page = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    done_page.set_margin_top(16);
+    done_page.set_margin_bottom(16);
+    done_page.set_margin_start(18);
+    done_page.set_margin_end(18);
+
+    let done_status = adw::StatusPage::builder()
+        .icon_name("emblem-ok-symbolic")
+        .title(tr(en, "iPhone Ready", "iPhone Siap"))
+        .description(tr(
+            en,
+            "Your device is configured and ready to mirror.",
+            "Perangkat Anda sudah siap digunakan untuk mirroring.",
+        ))
+        .build();
+    done_status.set_vexpand(true);
+
+    let done_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    done_actions.set_halign(gtk::Align::End);
+    let done_close_btn = gtk::Button::with_label(tr(en, "Done", "Selesai"));
+    let done_start_btn = gtk::Button::with_label(tr(en, "Start Mirroring", "Mulai Mirror"));
+    done_start_btn.add_css_class("suggested-action");
+    done_actions.append(&done_close_btn);
+    done_actions.append(&done_start_btn);
+
+    done_page.append(&done_status);
+    done_page.append(&done_actions);
+
+    stack.add_named(&usb_page, Some("usb"));
+    stack.add_named(&wifi_page, Some("wifi"));
+    stack.add_named(&done_page, Some("done"));
+    stack.set_visible_child_name("usb");
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&stack));
+    win.set_content(Some(&toolbar));
+
+    let active_device: Rc<RefCell<Option<WizardDeviceInfo>>> = Rc::new(RefCell::new(None));
+    let pairing_in_flight = Rc::new(Cell::new(false));
+
+    let sync_wizard_ui: Rc<dyn Fn(&[WizardDeviceInfo])> = {
+        let active_dev = active_device.clone();
+        let pairing_busy = pairing_in_flight.clone();
+        let usb_row = usb_status_row.clone();
+        let usb_icon = usb_status_icon.clone();
+        let usb_next = usb_next_btn.clone();
+        let wifi_row = wifi_status_row.clone();
+        let wifi_icon = wifi_status_icon.clone();
+        let wifi_spin = wifi_spinner.clone();
+        let wifi_pair = wifi_pair_btn.clone();
+        let wifi_skip = wifi_skip_btn.clone();
+        let done_sp = done_status.clone();
+        Rc::new(move |list: &[WizardDeviceInfo]| {
+            let chosen = list
+                .iter()
+                .find(|d| d.connection == "USB" && d.paired)
+                .or_else(|| list.iter().find(|d| d.connection == "USB"))
+                .or_else(|| list.iter().find(|d| d.paired))
+                .cloned();
+            *active_dev.borrow_mut() = chosen.clone();
+
+            match &chosen {
+                Some(dev) if dev.connection == "USB" && dev.paired => {
+                    usb_icon.set_icon_name(Some("emblem-ok-symbolic"));
+                    usb_row.set_title(&gtk::glib::markup_escape_text(&format!(
+                        "{} ({})",
+                        dev.name, dev.model
+                    )));
+                    usb_row.set_subtitle(tr(
+                        en,
+                        "USB paired and trusted",
+                        "USB sudah terhubung dan dipercaya",
+                    ));
+                    usb_next.set_sensitive(true);
+                }
+                Some(dev) if dev.connection == "USB" && !dev.paired => {
+                    usb_icon.set_icon_name(Some("dialog-warning-symbolic"));
+                    usb_row.set_title(tr(
+                        en,
+                        "USB iPhone awaiting Trust",
+                        "iPhone USB menunggu persetujuan Trust",
+                    ));
+                    let short: String = dev.udid.chars().take(8).collect();
+                    usb_row.set_subtitle(&gtk::glib::markup_escape_text(&format!(
+                        "{short} — {}",
+                        tr(
+                            en,
+                            "Unlock iPhone and tap Trust This Computer",
+                            "Buka kunci iPhone dan ketuk Percayai Komputer Ini"
+                        )
+                    )));
+                    usb_next.set_sensitive(false);
+                }
+                Some(dev) => {
+                    usb_icon.set_icon_name(Some("emblem-ok-symbolic"));
+                    usb_row.set_title(&gtk::glib::markup_escape_text(&format!(
+                        "{} ({})",
+                        dev.name, dev.connection
+                    )));
+                    usb_row.set_subtitle(tr(
+                        en,
+                        "Paired device already available over Wi-Fi",
+                        "Perangkat terpasang sudah tersedia lewat Wi-Fi",
+                    ));
+                    usb_next.set_sensitive(true);
+                }
+                None => {
+                    usb_icon.set_icon_name(Some("network-offline-symbolic"));
+                    usb_row.set_title(tr(en, "Waiting for USB iPhone...", "Menunggu iPhone USB..."));
+                    usb_row.set_subtitle(tr(
+                        en,
+                        "Plug in your device and unlock it",
+                        "Sambungkan perangkat dan buka kuncinya",
+                    ));
+                    usb_next.set_sensitive(false);
+                }
+            }
+
+            if let Some(dev) = &chosen {
+                if dev.wifi_paired {
+                    pairing_busy.set(false);
+                    wifi_spin.set_visible(false);
+                    wifi_icon.set_icon_name(Some("emblem-ok-symbolic"));
+                    wifi_row.set_title(tr(en, "Wi-Fi pairing saved", "Pairing Wi-Fi tersimpan"));
+                    let detail = match &dev.wifi_ip {
+                        Some(ip) => format!("IP {ip}"),
+                        None => tr(en, "Ready for wireless mirroring", "Siap untuk mirroring nirkabel")
+                            .to_string(),
+                    };
+                    wifi_row.set_subtitle(&gtk::glib::markup_escape_text(&detail));
+                    wifi_pair.set_label(tr(en, "Refresh Wi-Fi", "Perbarui Wi-Fi"));
+                    wifi_pair.set_sensitive(dev.connection == "USB" && dev.paired);
+                    wifi_skip.set_label(tr(en, "Continue", "Lanjutkan"));
+                } else if pairing_busy.get() {
+                    wifi_spin.set_visible(true);
+                    wifi_row.set_title(tr(
+                        en,
+                        "Pairing Wi-Fi over USB...",
+                        "Memasang Wi-Fi via USB...",
+                    ));
+                    wifi_row.set_subtitle(tr(
+                        en,
+                        "Keep your iPhone unlocked until complete",
+                        "Biarkan iPhone tidak terkunci hingga selesai",
+                    ));
+                    wifi_pair.set_sensitive(false);
+                    wifi_skip.set_label(tr(en, "Skip", "Lewati"));
+                } else {
+                    wifi_spin.set_visible(false);
+                    wifi_icon.set_icon_name(Some("network-wireless-symbolic"));
+                    wifi_row.set_title(tr(en, "Wi-Fi Pairing", "Pairing Wi-Fi"));
+                    wifi_row.set_subtitle(tr(
+                        en,
+                        "Not configured yet (requires USB cable)",
+                        "Belum dikonfigurasi (butuh kabel USB)",
+                    ));
+                    wifi_pair.set_label(tr(en, "Pair Wi-Fi over USB", "Pasangkan Wi-Fi"));
+                    wifi_pair.set_sensitive(dev.connection == "USB" && dev.paired);
+                    wifi_skip.set_label(tr(en, "Skip", "Lewati"));
+                }
+
+                let wifi_text = if dev.wifi_paired {
+                    tr(en, "USB + Wi-Fi ready", "Siap USB + Wi-Fi")
+                } else {
+                    tr(en, "USB ready", "Siap USB")
+                };
+                done_sp.set_title(&format!("{} — {}", dev.name, wifi_text));
+                done_sp.set_description(Some(&format!(
+                    "{}{}",
+                    dev.model,
+                    dev.wifi_ip
+                        .as_deref()
+                        .map(|ip| format!(" · Wi-Fi {ip}"))
+                        .unwrap_or_default()
+                )));
+            }
+        })
+    };
+
+    let initial_snapshot = hub.snapshot();
+    sync_wizard_ui(&initial_snapshot);
+    let sub_id = hub.subscribe(sync_wizard_ui.clone());
+
+    let set_step = {
+        let stack = stack.clone();
+        let title = header_title.clone();
+        let back = back_btn.clone();
+        Rc::new(move |step_name: &str| {
+            stack.set_visible_child_name(step_name);
+            match step_name {
+                "usb" => {
+                    title.set_subtitle(tr(
+                        en,
+                        "Step 1 of 3 · Connect USB",
+                        "Langkah 1 dari 3 · Hubungkan USB",
+                    ));
+                    back.set_visible(false);
+                }
+                "wifi" => {
+                    title.set_subtitle(tr(
+                        en,
+                        "Step 2 of 3 · Wi-Fi Pairing",
+                        "Langkah 2 dari 3 · Pairing Wi-Fi",
+                    ));
+                    back.set_visible(true);
+                }
+                "done" => {
+                    title.set_subtitle(tr(en, "Step 3 of 3 · Ready", "Langkah 3 dari 3 · Siap"));
+                    back.set_visible(true);
+                }
+                _ => {}
+            }
+        })
+    };
+
+    usb_refresh_btn.connect_clicked({
+        let on_refresh = actions.on_refresh.clone();
+        move |_| on_refresh()
+    });
+    usb_next_btn.connect_clicked({
+        let go = set_step.clone();
+        move |_| go("wifi")
+    });
+    wifi_skip_btn.connect_clicked({
+        let go = set_step.clone();
+        move |_| go("done")
+    });
+    wifi_pair_btn.connect_clicked({
+        let active_dev = active_device.clone();
+        let busy = pairing_in_flight.clone();
+        let on_setup_wifi = actions.on_setup_wifi.clone();
+        let sync = sync_wizard_ui.clone();
+        let hub_ref = hub.clone();
+        move |_| {
+            let udid = active_dev
+                .borrow()
+                .as_ref()
+                .map(|d| d.udid.clone())
+                .unwrap_or_default();
+            if udid.is_empty() {
+                return;
+            }
+            busy.set(true);
+            sync(&hub_ref.snapshot());
+            on_setup_wifi(udid);
+        }
+    });
+    back_btn.connect_clicked({
+        let stack = stack.clone();
+        let go = set_step.clone();
+        move |_| match stack.visible_child_name().as_deref() {
+            Some("wifi") => go("usb"),
+            Some("done") => go("wifi"),
+            _ => {}
+        }
+    });
+    done_close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| w.close()
+    });
+    done_start_btn.connect_clicked({
+        let w = win.clone();
+        let active_dev = active_device.clone();
+        let start = actions.on_start_mirror.clone();
+        move |_| {
+            if let Some(dev) = active_dev.borrow().clone() {
+                let use_wifi = dev.connection != "USB" || (dev.wifi_paired && dev.wifi_reachable);
+                w.close();
+                start(dev.udid, use_wifi, dev.wifi_ip);
+            } else {
+                w.close();
+            }
+        }
+    });
+
+    win.connect_close_request({
+        let hub_ref = hub.clone();
+        move |_| {
+            hub_ref.unsubscribe(sub_id);
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    win.present();
+}

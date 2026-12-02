@@ -5205,7 +5205,12 @@ async fn run_physical_tunnel_display_async(
     };
 
     while !stop.load(Ordering::Relaxed) && crate::mirror::current_live_session_gen() == session_gen {
-        match udp_rx.recv_timeout(Duration::from_millis(80)) {
+        let rx_timeout_ms = if sent_first_key && last_pkt_at.elapsed() >= Duration::from_secs(1) {
+            250
+        } else {
+            80
+        };
+        match udp_rx.recv_timeout(Duration::from_millis(rx_timeout_ms)) {
             Ok((sport, dport, data)) => {
                 if dport != RECEIVER_VIDEO_PORT {
                     continue;

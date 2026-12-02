@@ -1139,6 +1139,77 @@ pub fn has_remote_record(udid: &str) -> bool {
     find_record(udid).is_some()
 }
 
+/// Removes saved RemotePairing `.plist` files, in-memory reachability cache, and `wifi_state.json`
+/// metadata for a previously paired device so old devices disappear cleanly from the device list.
+pub fn forget_device(udid: &str) -> Result<bool, String> {
+    let clean = udid.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+    {
+        return Err("Invalid device UDID.".to_string());
+    }
+
+    let mut removed_any = false;
+    let file_name = format!("remote_{clean}.plist");
+    for dir in record_dirs() {
+        let path = dir.join(&file_name);
+        if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("Failed removing {}: {e}", path.display()))?;
+            removed_any = true;
+        }
+    }
+
+    if let Ok(mut g) = wifi_reachability_cache().lock() {
+        if g.remove(clean).is_some() {
+            removed_any = true;
+        }
+    }
+    if let Ok(mut g) = wifi_post_stop_grace_map().lock() {
+        if g.remove(clean).is_some() {
+            removed_any = true;
+        }
+    }
+
+    let mut root = load_wifi_state_value();
+    if let Some(root_obj) = root.as_object_mut() {
+        let mut state_changed = false;
+        if let Some(devs) = root_obj.get_mut("devices").and_then(|v| v.as_object_mut()) {
+            if devs.remove(clean).is_some() {
+                state_changed = true;
+            }
+        }
+        if root_obj
+            .get("primary_udid")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p == clean)
+        {
+            let next_primary = root_obj
+                .get("devices")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.keys().next().cloned());
+            match next_primary {
+                Some(next) => {
+                    root_obj.insert("primary_udid".into(), Value::String(next));
+                }
+                None => {
+                    root_obj.remove("primary_udid");
+                }
+            }
+            state_changed = true;
+        }
+        if state_changed {
+            sync_top_level_wifi_fields(root_obj, None);
+            save_wifi_state_value(&root)?;
+            removed_any = true;
+        }
+    }
+
+    Ok(removed_any)
+}
+
 pub fn wifi_paired_udids() -> Vec<String> {
     let state = load_wifi_state_value();
     let mut found = HashSet::new();
