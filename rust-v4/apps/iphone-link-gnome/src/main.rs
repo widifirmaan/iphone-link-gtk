@@ -342,7 +342,7 @@ fn build_ui(app: &adw::Application) {
 
     // Minimalist GNOME Header Bar (Back on Settings / Stop+Status left, Controls + Menu right)
     let content_header = adw::HeaderBar::builder()
-        .show_start_title_buttons(false)
+        .show_start_title_buttons(true)
         .show_end_title_buttons(true)
         .build();
     let content_title = adw::WindowTitle::new("", "");
