@@ -657,8 +657,7 @@ fn build_ui(app: &adw::Application) {
     quick_nav_box.set_visible(false);
 
     // Secondary hardware & stage actions inside the unified 3-dot menu (uniform left-aligned rows & toggles)
-    let (wake_lock_menu_row, wake_lock_lbl, wake_lock_switch) =
-        build_menu_toggle_row("Wake / Lock");
+    let (wake_lock_menu_row, wake_lock_lbl, wake_lock_switch) = build_menu_toggle_row("Lock");
     let (mute_menu_row, mute_lbl, mute_switch) = build_menu_toggle_row("Mute");
     let (stealth_menu_row, stealth_quick_lbl, stealth_quick_switch) =
         build_menu_toggle_row("Stealth Dim");
@@ -1476,7 +1475,7 @@ fn build_ui(app: &adw::Application) {
                 restart_mirror_btn.set_tooltip_text(Some("Restart mirroring session"));
                 menu_notif_lbl.set_label("Notifications");
                 menu_kbd_lbl.set_label("Keyboard");
-                wake_lock_lbl.set_label("Wake / Lock");
+                wake_lock_lbl.set_label("Lock");
                 mute_lbl.set_label("Mute");
                 scan_wifi_btn.set_label("Scan");
                 pair_wifi_btn.set_label("Pair USB");
@@ -1574,7 +1573,7 @@ fn build_ui(app: &adw::Application) {
                 restart_mirror_btn.set_tooltip_text(Some("Mulai ulang sesi mirroring"));
                 menu_notif_lbl.set_label("Notifikasi");
                 menu_kbd_lbl.set_label("Papan Ketik");
-                wake_lock_lbl.set_label("Bangunkan / Kunci");
+                wake_lock_lbl.set_label("Kunci");
                 mute_lbl.set_label("Bisukan");
                 scan_wifi_btn.set_label("Pindai");
                 pair_wifi_btn.set_label("Atur USB");
@@ -2279,37 +2278,53 @@ fn build_ui(app: &adw::Application) {
         let updates = device_actions_tx.clone();
         let suppress = suppress_wake_lock_signal.clone();
         let stealth_sync = pending_auto_stealth_sync.clone();
+        let settings = app_settings.clone();
         move |sw| {
             if suppress.get() {
                 return;
             }
             let want_lock = sw.is_active();
+            let rs = settings.borrow().restore_steps;
             let op_gen = next_wake_lock_op_gen();
             let sync_slot = stealth_sync.clone();
             let upd = updates.clone();
             status.set_label(if want_lock {
                 "Locking iPhone..."
             } else {
-                "Waking iPhone..."
+                "Waking, unlocking & enabling Stealth Dim..."
             });
             let _ = thread::Builder::new()
-                .name("iphone-wake-lock-toggle".to_string())
+                .name("iphone-lock-toggle".to_string())
                 .spawn(move || {
-                    let result = match set_iphone_wake_or_lock_serialized(want_lock, op_gen) {
-                        Ok((msg, stealth_restored)) => {
-                            if stealth_restored {
-                                sync_slot.store(0, Ordering::SeqCst);
+                    let result =
+                        match set_iphone_wake_or_lock_serialized(want_lock, rs, op_gen) {
+                            Ok((msg, stealth_state_opt)) => {
+                                if let Some(active) = stealth_state_opt {
+                                    sync_slot.store(if active { 1 } else { 0 }, Ordering::SeqCst);
+                                }
+                                Ok(msg)
                             }
-                            Ok(msg)
-                        }
-                        Err(e) => Err(e),
-                    };
+                            Err(e) => Err(e),
+                        };
                     let _ = upd.send(DeviceActionUpdate {
                         action_id: usize::MAX,
                         result,
                     });
                     wake_bg_ui_pumps();
                 });
+        }
+    });
+    register_bg_ui_pump({
+        let stealth_sync = pending_auto_stealth_sync.clone();
+        let stealth_sw = stealth_quick_switch.clone();
+        let suppress_stealth = suppress_stealth_signal.clone();
+        move || {
+            let sync_val = stealth_sync.swap(-1, Ordering::SeqCst);
+            if sync_val >= 0 {
+                suppress_stealth.set(true);
+                stealth_sw.set_active(sync_val == 1);
+                suppress_stealth.set(false);
+            }
         }
     });
     mute_switch.connect_active_notify({
@@ -3591,15 +3606,71 @@ fn next_wake_lock_op_gen() -> u64 {
     WAKE_LOCK_OP_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-fn set_iphone_wake_or_lock_serialized(want_lock: bool, op_gen: u64) -> Result<(String, bool), String> {
+fn execute_lock_switch_wake_flow<FPin, FCurrent, FUnlock, FWake, FStealth>(
+    restore_steps: u32,
+    mut is_current: FCurrent,
+    load_pin: FPin,
+    mut unlock_fn: FUnlock,
+    mut wake_fn: FWake,
+    mut stealth_fn: FStealth,
+) -> Result<(String, Option<bool>), String>
+where
+    FCurrent: FnMut() -> bool,
+    FPin: FnOnce() -> Option<String>,
+    FUnlock: FnMut(&str) -> Result<bool, String>,
+    FWake: FnMut() -> Result<bool, String>,
+    FStealth: FnMut(u32) -> Result<String, String>,
+{
+    let unlocked = match load_pin().filter(|pin| validate_passcode(pin).is_ok()) {
+        Some(pin) => {
+            let ok = unlock_fn(&pin)?;
+            drop(pin);
+            if !ok {
+                return Err("The iPhone did not accept the wake and unlock HID sequence.".into());
+            }
+            true
+        }
+        None => {
+            if !wake_fn()? {
+                return Err("HID control unavailable for waking iPhone.".into());
+            }
+            false
+        }
+    };
+
+    let wait_slices = if unlocked { 9u8 } else { 4u8 };
+    for _ in 0..wait_slices {
+        if !is_current() {
+            return Ok(("Superseded by newer Lock toggle.".into(), None));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !is_current() {
+        return Ok(("Superseded by newer Lock toggle.".into(), None));
+    }
+
+    stealth_fn(restore_steps)?;
+    let msg = if unlocked {
+        "iPhone woken, unlocked, and Stealth Dim enabled."
+    } else {
+        "iPhone woken and Stealth Dim enabled (save a PIN in Preferences for auto-unlock)."
+    };
+    Ok((msg.into(), Some(true)))
+}
+
+fn set_iphone_wake_or_lock_serialized(
+    want_lock: bool,
+    restore_steps: u32,
+    op_gen: u64,
+) -> Result<(String, Option<bool>), String> {
     let _guard = WAKE_LOCK_SERIAL_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if WAKE_LOCK_OP_GEN.load(Ordering::Acquire) != op_gen {
-        return Ok(("Superseded by newer Wake / Lock toggle.".into(), false));
+        return Ok(("Superseded by newer Lock toggle.".into(), None));
     }
     if !iphone_link_apple::physical_stream::is_physical_hid_active() {
-        return Err("Start a paired mirroring session before using Wake / Lock.".into());
+        return Err("Start a paired mirroring session before using Lock.".into());
     }
     if want_lock {
         let res = iphone_link_apple::hid::lock_iphone_screen_with_hold(true);
@@ -3612,17 +3683,20 @@ fn set_iphone_wake_or_lock_serialized(want_lock: bool, op_gen: u64) -> Result<(S
                 } else {
                     "iPhone locked.".into()
                 },
-                res.stealth_restored,
+                res.stealth_restored.then_some(false),
             ))
         } else {
-            Ok(("Lock request debounced cleanly.".into(), false))
+            Ok(("Lock request debounced cleanly.".into(), None))
         }
     } else {
-        match iphone_link_apple::hid::wake_iphone_screen() {
-            Ok(true) => Ok(("Wake sent to iPhone.".into(), false)),
-            Ok(false) => Err("HID control unavailable for Wake.".into()),
-            Err(e) => Err(e),
-        }
+        execute_lock_switch_wake_flow(
+            restore_steps,
+            || WAKE_LOCK_OP_GEN.load(Ordering::Acquire) == op_gen,
+            || iphone_link_apple::hid::load_decrypted_pin().ok().flatten(),
+            |pin| Ok(iphone_link_apple::hid::wake_and_unlock_iphone(pin).dispatched),
+            iphone_link_apple::hid::wake_iphone_screen,
+            |rs| set_iphone_stealth_dim_serialized(true, rs, next_stealth_op_gen()),
+        )
     }
 }
 
@@ -6743,11 +6817,89 @@ mod tests {
         let g1 = next_wake_lock_op_gen();
         let g2 = next_wake_lock_op_gen();
         assert!(g1 < g2);
-        let (msg, restored) = set_iphone_wake_or_lock_serialized(true, g1).unwrap();
-        assert_eq!(msg, "Superseded by newer Wake / Lock toggle.");
-        assert!(!restored);
-        assert!(set_iphone_wake_or_lock_serialized(true, g2).is_err());
+        let (msg, stealth_state) = set_iphone_wake_or_lock_serialized(true, 4, g1).unwrap();
+        assert_eq!(msg, "Superseded by newer Lock toggle.");
+        assert_eq!(stealth_state, None);
+        assert!(set_iphone_wake_or_lock_serialized(true, 4, g2).is_err());
         assert!(set_iphone_mute_serialized(true).is_err());
+    }
+
+    #[test]
+    fn lock_switch_wakeup_runs_auto_unlock_then_stealth_in_order() {
+        let order = RefCell::new(Vec::new());
+        let (msg, stealth_state) = execute_lock_switch_wake_flow(
+            4,
+            || true,
+            || Some("123456".to_string()),
+            |pin| {
+                assert_eq!(pin, "123456");
+                order.borrow_mut().push("unlock");
+                Ok(true)
+            },
+            || {
+                order.borrow_mut().push("wake_only");
+                Ok(true)
+            },
+            |rs| {
+                assert_eq!(rs, 4);
+                order.borrow_mut().push("stealth");
+                Ok("ok".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["unlock", "stealth"]);
+        assert_eq!(stealth_state, Some(true));
+        assert!(msg.contains("unlocked") && msg.contains("Stealth Dim"));
+
+        // When no PIN is saved, falls back to wake then stealth without error
+        let order2 = RefCell::new(Vec::new());
+        let (msg2, stealth2) = execute_lock_switch_wake_flow(
+            4,
+            || true,
+            || None,
+            |_| {
+                order2.borrow_mut().push("unlock");
+                Ok(true)
+            },
+            || {
+                order2.borrow_mut().push("wake_only");
+                Ok(true)
+            },
+            |_| {
+                order2.borrow_mut().push("stealth");
+                Ok("ok".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order2.borrow(), vec!["wake_only", "stealth"]);
+        assert_eq!(stealth2, Some(true));
+        assert!(msg2.contains("Stealth Dim"));
+
+        // When superseded by a newer Lock toggle mid-wait, skips stealth cleanly
+        let order3 = RefCell::new(Vec::new());
+        let still_active = Cell::new(true);
+        let (msg3, stealth3) = execute_lock_switch_wake_flow(
+            4,
+            || {
+                let cur = still_active.get();
+                still_active.set(false);
+                cur
+            },
+            || Some("123456".to_string()),
+            |_| {
+                order3.borrow_mut().push("unlock");
+                Ok(true)
+            },
+            || Ok(true),
+            |_| {
+                order3.borrow_mut().push("stealth");
+                Ok("ok".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(*order3.borrow(), vec!["unlock"]);
+        assert_eq!(stealth3, None);
+        assert!(msg3.contains("Superseded"));
     }
 
     #[test]
