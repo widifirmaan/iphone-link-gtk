@@ -3401,6 +3401,12 @@ async fn scan_devices_with_probe(
                     let paired = usbmuxd.get_pair_record(&device.udid).await.is_ok();
                     let wifi_state = iphone_link_apple::wifi::get_device_wifi_state(&device.udid);
                     let wifi_paired = paired_wifi_set.contains(&device.udid);
+                    if connection == "Wi-Fi"
+                        && !wifi_paired
+                        && iphone_link_apple::wifi::is_device_wifi_forgotten(&device.udid)
+                    {
+                        continue;
+                    }
                     let wifi_ip = network_ip.or_else(|| {
                         wifi_state
                             .get("last_ip")
@@ -3968,10 +3974,10 @@ fn attach_scan_updates(
 
                         let forget_item = make_menu_item(
                             device_manager::tr(en, "Forget Device...", "Hapus Perangkat..."),
-                            device.wifi_paired || device.wifi_ip.is_some(),
+                            device.wifi_paired || device.wifi_ip.is_some() || device.connection == "Wi-Fi",
                             true,
                         );
-                        if !device.wifi_paired && device.wifi_ip.is_none() {
+                        if !device.wifi_paired && device.wifi_ip.is_none() && device.connection != "Wi-Fi" {
                             forget_item.set_tooltip_text(Some(device_manager::tr(
                                 en,
                                 "Only saved Wi-Fi devices can be removed here; revoke USB Trust on iPhone Settings.",
@@ -5754,7 +5760,9 @@ mod tests {
         let removed = iphone_link_apple::wifi::forget_device(target_udid).unwrap();
         assert!(removed);
         assert!(!iphone_link_apple::wifi::has_remote_record(target_udid));
+        assert!(iphone_link_apple::wifi::is_device_wifi_forgotten(target_udid));
         assert!(iphone_link_apple::wifi::has_remote_record(other_udid));
+        assert!(!iphone_link_apple::wifi::is_device_wifi_forgotten(other_udid));
         let state = iphone_link_apple::wifi::load_wifi_state_value();
         let devs = state.get("devices").and_then(|v| v.as_object()).unwrap();
         assert!(!devs.contains_key(target_udid));

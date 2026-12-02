@@ -541,6 +541,7 @@ pub fn save_remote_record_with_unlock_key(
     if written.is_empty() {
         return Err(errors.join("; "));
     }
+    clear_device_wifi_forgotten(udid);
     Ok(written)
 }
 
@@ -1203,6 +1204,15 @@ pub fn forget_device(udid: &str) -> Result<bool, String> {
                 state_changed = true;
             }
         }
+        let forgotten_arr = root_obj
+            .entry("forgotten_udids".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = forgotten_arr.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(clean)) {
+                arr.push(Value::String(clean.to_string()));
+                state_changed = true;
+            }
+        }
         if root_obj
             .get("primary_udid")
             .and_then(|v| v.as_str())
@@ -1230,6 +1240,39 @@ pub fn forget_device(udid: &str) -> Result<bool, String> {
     }
 
     Ok(removed_any)
+}
+
+pub fn is_device_wifi_forgotten(udid: &str) -> bool {
+    let clean = udid.trim();
+    if clean.is_empty() || has_remote_record(clean) {
+        return false;
+    }
+    let root = load_wifi_state_value();
+    root.get("forgotten_udids")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(clean)))
+}
+
+pub fn clear_device_wifi_forgotten(udid: &str) {
+    let clean = udid.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let _state_guard = wifi_state_lock().lock().ok();
+    let mut root = load_wifi_state_value();
+    let Some(root_obj) = root.as_object_mut() else {
+        return;
+    };
+    if let Some(arr) = root_obj
+        .get_mut("forgotten_udids")
+        .and_then(|v| v.as_array_mut())
+    {
+        let before = arr.len();
+        arr.retain(|v| v.as_str() != Some(clean));
+        if arr.len() != before {
+            let _ = save_wifi_state_value(&root);
+        }
+    }
 }
 
 pub fn wifi_paired_udids() -> Vec<String> {

@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::gio;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WizardDeviceInfo {
@@ -105,30 +104,90 @@ pub fn confirm_forget_device(
     };
     let body = if en {
         format!(
-            "Removes saved Wi-Fi RemotePairing credentials and cached state for {label} ({short_udid}). You can pair it again anytime via USB.\n\nIf this iPhone is currently plugged in over USB, iOS Trust remains managed on the iPhone."
+            "Removes saved Wi-Fi RemotePairing credentials and cached state for {label} ({short_udid}). It will be hidden from wireless discovery until paired again via USB.\n\nIf this iPhone is currently plugged in over USB, iOS Trust remains managed directly on the iPhone."
         )
     } else {
         format!(
-            "Menghapus kredensial Wi-Fi RemotePairing dan cache tersimpan untuk {label} ({short_udid}). Anda dapat memasangkannya lagi kapan saja via USB.\n\nJika iPhone masih tercolok lewat USB, status Trust tetap diatur langsung di iPhone."
+            "Menghapus kredensial Wi-Fi RemotePairing dan cache tersimpan untuk {label} ({short_udid}). Perangkat ini akan disembunyikan dari daftar nirkabel hingga dipasangkan lagi via USB.\n\nJika iPhone masih tercolok lewat USB, status Trust tetap diatur langsung di iPhone."
         )
     };
 
-    let dialog = adw::AlertDialog::builder()
-        .heading(heading)
-        .body(body)
-        .default_response("cancel")
-        .close_response("cancel")
+    let dialog = adw::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .default_width(400)
+        .resizable(false)
+        .title(&heading)
         .build();
-    dialog.add_response("cancel", tr(en, "Cancel", "Batal"));
-    dialog.add_response("forget", tr(en, "Forget Device", "Hapus Perangkat"));
-    dialog.set_response_appearance("forget", adw::ResponseAppearance::Destructive);
 
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    card.set_margin_top(22);
+    card.set_margin_bottom(20);
+    card.set_margin_start(24);
+    card.set_margin_end(24);
+
+    let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    icon.set_pixel_size(34);
+    icon.add_css_class("warning");
+    icon.set_halign(gtk::Align::Center);
+
+    let title_lbl = gtk::Label::new(Some(&heading));
+    title_lbl.add_css_class("title-3");
+    title_lbl.set_wrap(true);
+    title_lbl.set_justify(gtk::Justification::Center);
+    title_lbl.set_halign(gtk::Align::Center);
+
+    let body_lbl = gtk::Label::new(Some(&body));
+    body_lbl.add_css_class("dim-label");
+    body_lbl.set_wrap(true);
+    body_lbl.set_max_width_chars(42);
+    body_lbl.set_justify(gtk::Justification::Center);
+    body_lbl.set_halign(gtk::Align::Center);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    actions.set_homogeneous(true);
+    actions.set_margin_top(6);
+
+    let cancel_btn = gtk::Button::with_label(tr(en, "Cancel", "Batal"));
+    cancel_btn.set_height_request(36);
+    let forget_btn = gtk::Button::with_label(tr(en, "Forget Device", "Hapus Perangkat"));
+    forget_btn.add_css_class("destructive-action");
+    forget_btn.set_height_request(36);
+
+    actions.append(&cancel_btn);
+    actions.append(&forget_btn);
+
+    card.append(&icon);
+    card.append(&title_lbl);
+    card.append(&body_lbl);
+    card.append(&actions);
+    dialog.set_content(Some(&card));
+
+    cancel_btn.connect_clicked({
+        let d = dialog.clone();
+        move |_| d.close()
+    });
     let udid = device.udid.clone();
-    dialog.choose(Some(parent), None::<&gio::Cancellable>, move |response| {
-        if response == "forget" {
+    forget_btn.connect_clicked({
+        let d = dialog.clone();
+        move |_| {
+            d.close();
             on_confirm(udid.clone());
         }
     });
+    let esc = gtk::EventControllerKey::new();
+    esc.connect_key_pressed({
+        let d = dialog.clone();
+        move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                d.close();
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(esc);
+    dialog.present();
 }
 
 #[derive(Clone)]
