@@ -595,8 +595,18 @@ pub fn open_add_device_wizard(
     };
 
     hub.clear_deps_install_result();
+    let sync_deps_for_sub = {
+        let sync = sync_deps_ui.clone();
+        let busy_guard = deps_installing.clone();
+        Rc::new(move |outcome: Option<&(bool, String)>| {
+            if outcome.is_some() && !busy_guard.get() {
+                return;
+            }
+            sync(outcome);
+        })
+    };
     sync_deps_ui(None);
-    let deps_sub_id = hub.subscribe_deps(sync_deps_ui.clone());
+    let deps_sub_id = hub.subscribe_deps(sync_deps_for_sub);
 
     let active_device: Rc<RefCell<Option<WizardDeviceInfo>>> = Rc::new(RefCell::new(None));
     let pairing_in_flight = Rc::new(Cell::new(false));
@@ -825,7 +835,9 @@ pub fn open_add_device_wizard(
     deps_check_btn.connect_clicked({
         let sync = sync_deps_ui.clone();
         let hub_ref = hub.clone();
+        let busy = deps_installing.clone();
         move |_| {
+            busy.set(false);
             hub_ref.clear_deps_install_result();
             sync(None);
         }

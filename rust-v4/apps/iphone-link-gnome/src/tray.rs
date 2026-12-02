@@ -23,6 +23,7 @@ pub struct TrayStateSnapshot {
     pub landscape: bool,
     pub stealth: bool,
     pub muted: bool,
+    pub mirror_active: bool,
 }
 
 const SNI_XML: &str = r#"
@@ -144,7 +145,7 @@ impl LinuxTrayHost {
             .property(|_conn, _sender, _path, _iface, prop| match prop {
                 "Category" => "Hardware".to_variant(),
                 "Id" => "io.github.kelvindaniyar.iphone-link".to_variant(),
-                "Title" => "iPhone Link".to_variant(),
+                "Title" => "iPhone Link GTK".to_variant(),
                 "Status" => "Active".to_variant(),
                 "IconName" => "io.github.kelvindaniyar.iphone-link".to_variant(),
                 "IconThemePath" => resolve_icon_theme_path().to_variant(),
@@ -302,10 +303,10 @@ fn map_menu_id_to_event(id: i32) -> Option<TrayEvent> {
     }
 }
 
-fn menu_item_variant(id: i32, label: &str, checked: Option<bool>) -> glib::Variant {
+fn menu_item_variant(id: i32, label: &str, checked: Option<bool>, enabled: bool) -> glib::Variant {
     let mut props = std::collections::HashMap::<String, glib::Variant>::new();
     props.insert("label".to_string(), label.to_variant());
-    props.insert("enabled".to_string(), true.to_variant());
+    props.insert("enabled".to_string(), enabled.to_variant());
     props.insert("visible".to_string(), true.to_variant());
     if let Some(state) = checked {
         props.insert("toggle-type".to_string(), "checkmark".to_variant());
@@ -325,13 +326,13 @@ fn build_dbusmenu_layout(
     let mut root_props = std::collections::HashMap::<String, glib::Variant>::new();
     root_props.insert("children-display".to_string(), "submenu".to_variant());
     let children = vec![
-        menu_item_variant(1, "Show / Hide iPhone Link", None),
-        menu_item_variant(2, "Launch on Startup", Some(snap.startup)),
-        menu_item_variant(3, "Landscape Mode", Some(snap.landscape)),
-        menu_item_variant(4, "Stealth Dim", Some(snap.stealth)),
-        menu_item_variant(5, "Mute PC Audio", Some(snap.muted)),
-        menu_item_variant(7, "Check for Updates", None),
-        menu_item_variant(8, "Quit", None),
+        menu_item_variant(1, "Show / Hide iPhone Link GTK", None, true),
+        menu_item_variant(2, "Launch on Startup", Some(snap.startup), true),
+        menu_item_variant(3, "Landscape Mode", Some(snap.landscape), snap.mirror_active),
+        menu_item_variant(4, "Stealth Dim", Some(snap.stealth), snap.mirror_active),
+        menu_item_variant(5, "Mute PC Audio", Some(snap.muted), true),
+        menu_item_variant(7, "Check for Updates", None, true),
+        menu_item_variant(8, "Quit", None, true),
     ];
     (0, root_props, children)
 }

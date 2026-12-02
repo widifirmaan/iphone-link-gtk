@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gstreamer as gst;
@@ -91,6 +91,11 @@ pub struct LinuxCodecSupport {
     pub hevc_decoder: Option<String>,
 }
 
+pub fn probe_codec_support_cached() -> &'static LinuxCodecSupport {
+    static CACHED: OnceLock<LinuxCodecSupport> = OnceLock::new();
+    CACHED.get_or_init(probe_codec_support)
+}
+
 pub fn probe_codec_support() -> LinuxCodecSupport {
     if gst::init().is_err() {
         return LinuxCodecSupport {
@@ -133,7 +138,7 @@ impl GStreamerVideoDecoder {
 
         let launch = format!(
             "appsrc name=iphone_link_source is-live=true format=time block=false \
-             ! {} config-interval=-1 ! decodebin ! videoconvert n-threads=0 \
+             ! {} config-interval=-1 ! decodebin ! videoconvert n-threads=2 \
              ! video/x-raw,format=BGRA \
              ! appsink name=iphone_link_sink sync=false max-buffers=1 drop=true",
             codec.parser_name()

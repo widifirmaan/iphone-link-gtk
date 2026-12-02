@@ -13,6 +13,30 @@ pub const DEFAULT_VERTICAL_CHROME: i32 = 154;
 
 /// Default modern iPhone portrait aspect ratio (9 : 19.5) before first video frame.
 pub const DEFAULT_IPHONE_ASPECT_RATIO: f64 = 9.0 / 19.5;
+/// Default iPad portrait aspect ratio (3 : 4) when iPad profile is selected.
+pub const DEFAULT_IPAD_ASPECT_RATIO: f64 = 3.0 / 4.0;
+
+/// Resolves stage aspect ratio honoring user `device_profile` preference (`"auto"`, `"iphone"`, `"ipad"`).
+pub fn resolve_profile_aspect_ratio(profile: &str, detected_aspect: f64) -> f64 {
+    let fallback = detected_aspect.clamp(0.35, 2.50);
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "iphone" => {
+            if fallback > 1.0 {
+                (19.5_f64 / 9.0_f64).clamp(0.35, 2.50)
+            } else {
+                DEFAULT_IPHONE_ASPECT_RATIO
+            }
+        }
+        "ipad" => {
+            if fallback > 1.0 {
+                (4.0_f64 / 3.0_f64).clamp(0.35, 2.50)
+            } else {
+                DEFAULT_IPAD_ASPECT_RATIO
+            }
+        }
+        _ => fallback,
+    }
+}
 
 /// GDK rectangle FFI layout matching `GdkRectangle` for X11 workarea queries.
 #[repr(C)]
@@ -751,15 +775,31 @@ pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow, lang_en: bool) 
             },
             "<Ctrl>a <Ctrl>c <Ctrl>x <Ctrl>z",
         ),
+        (
+            if lang_en {
+                "Copy text from iPhone screen (OCR)"
+            } else {
+                "Salin teks dari layar iPhone (OCR)"
+            },
+            "<Alt>c",
+        ),
+        (
+            if lang_en {
+                "Copy links/URLs from screen (OCR)"
+            } else {
+                "Salin tautan/URL dari layar (OCR)"
+            },
+            "<Alt>b",
+        ),
     ] {
         clipboard_sec.add(adw::ShortcutsItem::new(title, accel));
     }
     dialog.add(clipboard_sec);
 
     let stealth = adw::ShortcutsSection::new(Some(if lang_en {
-        "Stealth Dim & Unlock"
+        "Stealth Dim & Power"
     } else {
-        "Layar Redup & Buka Kunci"
+        "Layar Redup & Daya"
     }));
     for (title, accel) in [
         (
@@ -772,11 +812,27 @@ pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow, lang_en: bool) 
         ),
         (
             if lang_en {
+                "Lock iPhone screen"
+            } else {
+                "Kunci layar iPhone"
+            },
+            "<Alt>l",
+        ),
+        (
+            if lang_en {
                 "Wake & unlock iPhone with saved PIN"
             } else {
                 "Bangunkan & buka kunci iPhone"
             },
             "<Alt>u",
+        ),
+        (
+            if lang_en {
+                "Clear input & frame buffers"
+            } else {
+                "Bersihkan cache input & frame"
+            },
+            "<Alt>r",
         ),
     ] {
         stealth.add(adw::ShortcutsItem::new(title, accel));
@@ -802,6 +858,18 @@ mod tests {
         assert_eq!(page_title("mirror", false), "Layar");
         assert_eq!(page_title("settings", true), "Preferences");
         assert_eq!(page_title("settings", false), "Pengaturan");
+    }
+
+    #[test]
+    fn profile_aspect_ratio_honors_iphone_ipad_and_auto() {
+        let ipad_portrait = resolve_profile_aspect_ratio("ipad", DEFAULT_IPHONE_ASPECT_RATIO);
+        assert!((ipad_portrait - 0.75).abs() < 1e-6);
+        let ipad_landscape = resolve_profile_aspect_ratio("ipad", 16.0 / 9.0);
+        assert!((ipad_landscape - (4.0 / 3.0)).abs() < 1e-6);
+        let iphone_portrait = resolve_profile_aspect_ratio("iphone", DEFAULT_IPAD_ASPECT_RATIO);
+        assert!((iphone_portrait - DEFAULT_IPHONE_ASPECT_RATIO).abs() < 1e-6);
+        let auto_custom = resolve_profile_aspect_ratio("auto", 0.62);
+        assert!((auto_custom - 0.62).abs() < 1e-6);
     }
 
     #[test]

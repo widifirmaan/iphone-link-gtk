@@ -31,6 +31,10 @@ pub enum UiShortcutCommand {
     PastePcText,
     SmartPaste,
     IphoneCopied,
+    CopyOcr,
+    GrabLink,
+    ClearCache,
+    LockScreen,
     ToggleLandscape,
     ToggleStealth,
     WakeUnlock,
@@ -208,10 +212,22 @@ pub fn create_input_router(
                         let _ = ui_shortcut_tx.send(UiShortcutCommand::PastePcText);
                         crate::wake_bg_ui_pumps();
                     }
-                    GlobalShortcutAction::CopyOcr
-                    | GlobalShortcutAction::GrabLink
-                    | GlobalShortcutAction::ClearCache
-                    | GlobalShortcutAction::LockScreen => {}
+                    GlobalShortcutAction::CopyOcr => {
+                        let _ = ui_shortcut_tx.send(UiShortcutCommand::CopyOcr);
+                        crate::wake_bg_ui_pumps();
+                    }
+                    GlobalShortcutAction::GrabLink => {
+                        let _ = ui_shortcut_tx.send(UiShortcutCommand::GrabLink);
+                        crate::wake_bg_ui_pumps();
+                    }
+                    GlobalShortcutAction::ClearCache => {
+                        let _ = ui_shortcut_tx.send(UiShortcutCommand::ClearCache);
+                        crate::wake_bg_ui_pumps();
+                    }
+                    GlobalShortcutAction::LockScreen => {
+                        let _ = ui_shortcut_tx.send(UiShortcutCommand::LockScreen);
+                        crate::wake_bg_ui_pumps();
+                    }
                     GlobalShortcutAction::ToggleLandscape => {
                         let _ = ui_shortcut_tx.send(UiShortcutCommand::ToggleLandscape);
                         crate::wake_bg_ui_pumps();

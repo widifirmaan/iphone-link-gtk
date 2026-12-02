@@ -26,8 +26,13 @@ mod input_bridge;
 mod link_grabber;
 mod linux_clipboard;
 #[allow(dead_code)]
+mod linux_ocr;
+#[allow(dead_code)]
 #[path = "../../iphone-link-desktop/src/native_input.rs"]
 mod native_input;
+#[allow(dead_code, unused_imports)]
+#[path = "../../iphone-link-desktop/src/ocr_engine.rs"]
+mod ocr_engine;
 mod settings;
 mod tray;
 #[allow(dead_code)]
@@ -1075,7 +1080,7 @@ fn build_ui(app: &adw::Application) {
     update_group.add(&auto_update_row);
 
     let update_status_row = adw::ActionRow::builder()
-        .title(&format!("iPhone Link v{}", updater::CURRENT_VERSION))
+        .title(&format!("iPhone Link GTK v{}", updater::CURRENT_VERSION))
         .subtitle("Ready to check for AppImage updates on GitHub")
         .build();
     let check_update_btn = gtk::Button::with_label("Check now");
@@ -1115,16 +1120,17 @@ fn build_ui(app: &adw::Application) {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("iPhone Link")
+        .title("iPhone Link GTK")
         .resizable(false)
         .content(&toast_overlay)
         .build();
+    let initial_aspect = gnome51_ui::resolve_profile_aspect_ratio(
+        &app_settings.borrow().device_profile,
+        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+    );
     let initial_area = gnome51_ui::query_monitor_work_area(None);
     if let Some(area) = initial_area {
-        let (init_w, init_h) = gnome51_ui::compute_companion_window_size(
-            area,
-            gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
-        );
+        let (init_w, init_h) = gnome51_ui::compute_companion_window_size(area, initial_aspect);
         window.set_size_request(init_w, init_h);
         window.set_default_size(init_w, init_h);
     } else {
@@ -1138,17 +1144,20 @@ fn build_ui(app: &adw::Application) {
     let snapped_on_startup = Rc::new(Cell::new(false));
     window.connect_map({
         let snapped = snapped_on_startup.clone();
+        let settings = app_settings.clone();
         move |win| {
             if snapped.replace(true) {
                 return;
             }
             let win_ref = win.clone();
+            let startup_aspect = gnome51_ui::resolve_profile_aspect_ratio(
+                &settings.borrow().device_profile,
+                gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+            );
             gtk::glib::timeout_add_local_once(Duration::from_millis(60), move || {
                 if let Some(area) = gnome51_ui::query_monitor_work_area(Some(&win_ref)) {
-                    let (target_w, target_h) = gnome51_ui::compute_companion_window_size(
-                        area,
-                        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
-                    );
+                    let (target_w, target_h) =
+                        gnome51_ui::compute_companion_window_size(area, startup_aspect);
                     gnome51_ui::apply_locked_window_size(&win_ref, area, target_w, target_h);
                 }
             });
@@ -1284,31 +1293,8 @@ fn build_ui(app: &adw::Application) {
         })
     };
 
-    // Transport toggles
-    usb_toggle.connect_toggled({
-        let active_transport = active_transport.clone();
-        let settings = app_settings.clone();
-        let persist = persist_settings.clone();
-        move |btn| {
-            if btn.is_active() {
-                *active_transport.borrow_mut() = "usb".to_string();
-                settings.borrow_mut().transport = "usb".to_string();
-                persist();
-            }
-        }
-    });
-    wifi_toggle.connect_toggled({
-        let active_transport = active_transport.clone();
-        let settings = app_settings.clone();
-        let persist = persist_settings.clone();
-        move |btn| {
-            if btn.is_active() {
-                *active_transport.borrow_mut() = "wifi".to_string();
-                settings.borrow_mut().transport = "wifi".to_string();
-                persist();
-            }
-        }
-    });
+    // Cached scan snapshot & tab-rerender callback hook (populated right after attach_scan_updates)
+    let rerender_scan_tabs: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
     // Theme & Language & Close-to-tray
     dark_mode_switch.connect_active_notify({
@@ -1733,9 +1719,13 @@ fn build_ui(app: &adw::Application) {
     window.connect_default_width_notify({
         let settings = app_settings.clone();
         let persist = persist_settings.clone();
+        let mirror_active = mirror_active_flag.clone();
         move |win| {
+            if mirror_active.get() {
+                return;
+            }
             let w = win.default_width();
-            if w >= 480 {
+            if w >= 480 && settings.borrow().window_width != w {
                 settings.borrow_mut().window_width = w;
                 persist();
             }
@@ -1744,9 +1734,13 @@ fn build_ui(app: &adw::Application) {
     window.connect_default_height_notify({
         let settings = app_settings.clone();
         let persist = persist_settings.clone();
+        let mirror_active = mirror_active_flag.clone();
         move |win| {
+            if mirror_active.get() {
+                return;
+            }
             let h = win.default_height();
-            if h >= 520 {
+            if h >= 520 && settings.borrow().window_height != h {
                 settings.borrow_mut().window_height = h;
                 persist();
             }
@@ -1768,9 +1762,15 @@ fn build_ui(app: &adw::Application) {
                 return;
             };
             let aspect = if mirror_active.get() {
-                f64::from(stage.ratio())
+                gnome51_ui::resolve_profile_aspect_ratio(
+                    &settings.borrow().device_profile,
+                    f64::from(stage.ratio()),
+                )
             } else {
-                gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO
+                gnome51_ui::resolve_profile_aspect_ratio(
+                    &settings.borrow().device_profile,
+                    gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+                )
             };
             let (rw, rh) = gnome51_ui::compute_companion_window_size_for_stage(
                 area,
@@ -1797,6 +1797,9 @@ fn build_ui(app: &adw::Application) {
         let settings = app_settings.clone();
         let persist = persist_settings.clone();
         let suppress = suppress_combo_signal.clone();
+        let win = window.clone();
+        let stage = stage_aspect.clone();
+        let mirror_active = mirror_active_flag.clone();
         move |row| {
             if suppress.get() {
                 return;
@@ -1808,6 +1811,27 @@ fn build_ui(app: &adw::Application) {
             };
             settings.borrow_mut().device_profile = prof.to_string();
             persist();
+            let aspect = gnome51_ui::resolve_profile_aspect_ratio(
+                prof,
+                if mirror_active.get() {
+                    f64::from(stage.ratio())
+                } else {
+                    gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO
+                },
+            );
+            stage.set_ratio(aspect as f32);
+            if !win.is_fullscreen() {
+                if let Some(area) = gnome51_ui::query_monitor_work_area(Some(&win)) {
+                    let (rw, rh) = gnome51_ui::compute_companion_window_size_for_stage(
+                        area,
+                        aspect,
+                        gnome51_ui::DEFAULT_VERTICAL_CHROME,
+                        gnome51_ui::HORIZONTAL_STAGE_MARGINS,
+                        mirror_active.get(),
+                    );
+                    gnome51_ui::apply_locked_window_size(&win, area, rw, rh);
+                }
+            }
         }
     });
 
@@ -2382,35 +2406,75 @@ fn build_ui(app: &adw::Application) {
         ],
     );
 
-    // Diagnostics & AMFI Developer Mode Unlock
+    // Diagnostics & AMFI Developer Mode Unlock (async worker to keep GTK main thread 0 ms non-blocking)
     let latest_zero_pii_log = Rc::new(RefCell::new(String::new()));
+    let (diag_tx, diag_rx) = mpsc::channel::<(u64, diagnostics::DiagnosticSnapshot)>();
+    let diag_gen = Rc::new(Cell::new(0u64));
+    let diag_pending_action: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
     let refresh_diagnostics_ui = {
-        let diag_rows = diag_rows.clone();
         let lang_en = lang_en_flag.clone();
         let selected_udid = selected_udid.clone();
         let lan_ep: Option<String> = clipboard_server
             .borrow()
             .as_ref()
             .and_then(|s| s.endpoint_url().map(str::to_string));
-        let log_slot = latest_zero_pii_log.clone();
+        let tx = diag_tx.clone();
+        let gen_cell = diag_gen.clone();
         Rc::new(move || {
-            let udid = selected_udid.borrow();
-            let udid_opt = (!udid.trim().is_empty()).then_some(udid.as_str());
-            let snap = diagnostics::collect_diagnostics(lang_en.get(), udid_opt, lan_ep.as_deref());
-            for (idx, item) in snap.rows.iter().enumerate() {
-                if let Some((row, icon)) = diag_rows.get(idx) {
-                    row.set_title(&escape_adw(&item.title));
-                    row.set_subtitle(&escape_adw(&item.detail));
-                    icon.set_icon_name(Some(if item.ok {
-                        "emblem-ok-symbolic"
-                    } else {
-                        "dialog-warning-symbolic"
-                    }));
-                }
-            }
-            *log_slot.borrow_mut() = snap.zero_pii_log;
+            let next_gen = gen_cell.get().wrapping_add(1);
+            gen_cell.set(next_gen);
+            let en = lang_en.get();
+            let udid = selected_udid.borrow().clone();
+            let ep = lan_ep.clone();
+            let tx = tx.clone();
+            let _ = thread::Builder::new()
+                .name("iphone-diag-probe".to_string())
+                .spawn(move || {
+                    let udid_opt = (!udid.trim().is_empty()).then_some(udid.as_str());
+                    let snap = diagnostics::collect_diagnostics(en, udid_opt, ep.as_deref());
+                    let _ = tx.send((next_gen, snap));
+                    wake_bg_ui_pumps();
+                });
         })
     };
+    register_bg_ui_pump({
+        let diag_rows = diag_rows.clone();
+        let log_slot = latest_zero_pii_log.clone();
+        let gen_cell = diag_gen.clone();
+        let pending_action = diag_pending_action.clone();
+        let status = status_message.clone();
+        let toast = show_toast.clone();
+        move || {
+            let mut latest = None;
+            while let Ok(item) = diag_rx.try_recv() {
+                latest = Some(item);
+            }
+            if let Some((item_gen, snap)) = latest {
+                if item_gen != gen_cell.get() {
+                    return;
+                }
+                for (idx, item) in snap.rows.iter().enumerate() {
+                    if let Some((row, icon)) = diag_rows.get(idx) {
+                        row.set_title(&escape_adw(&item.title));
+                        row.set_subtitle(&escape_adw(&item.detail));
+                        icon.set_icon_name(Some(if item.ok {
+                            "emblem-ok-symbolic"
+                        } else {
+                            "dialog-warning-symbolic"
+                        }));
+                    }
+                }
+                *log_slot.borrow_mut() = snap.zero_pii_log;
+                if let Some(action) = pending_action.take() {
+                    if action == "copy_log" {
+                        let txt = log_slot.borrow().clone();
+                        set_clipboard_text(&txt, &status, "Zero-PII diagnostic report copied.");
+                        toast("Diagnostic log copied.");
+                    }
+                }
+            }
+        }
+    });
     refresh_diagnostics_ui();
     refresh_diag_btn.connect_clicked({
         let refresh = refresh_diagnostics_ui.clone();
@@ -2419,13 +2483,19 @@ fn build_ui(app: &adw::Application) {
     copy_diag_btn.connect_clicked({
         let log_slot = latest_zero_pii_log.clone();
         let refresh = refresh_diagnostics_ui.clone();
+        let pending_action = diag_pending_action.clone();
         let status = status_message.clone();
         let toast = show_toast.clone();
         move |_| {
+            let current = log_slot.borrow().clone();
+            if current.is_empty() {
+                pending_action.set(Some("copy_log"));
+                status.set_label("Collecting Zero-PII diagnostic report...");
+            } else {
+                set_clipboard_text(&current, &status, "Zero-PII diagnostic report copied.");
+                toast("Diagnostic log copied.");
+            }
             refresh();
-            let txt = log_slot.borrow().clone();
-            set_clipboard_text(&txt, &status, "Zero-PII diagnostic report copied.");
-            toast("Diagnostic log copied.");
         }
     });
     copy_fixes_btn.connect_clicked({
@@ -2594,8 +2664,52 @@ fn build_ui(app: &adw::Application) {
         Ok(_) => {
             refresh_devices_btn.connect_clicked({
                 let tx = scan_commands_tx.clone();
+                let active_tr = active_transport.clone();
+                let status = status_message.clone();
                 move |_| {
-                    let _ = tx.send(ScanCommand::Refresh);
+                    if active_tr.borrow().as_str() == "wifi" {
+                        status.set_label("Scanning local Wi-Fi network for paired iPhones...");
+                        let _ = tx.send(ScanCommand::ScanWifi);
+                    } else {
+                        status.set_label("Refreshing connected USB devices...");
+                        let _ = tx.send(ScanCommand::Refresh);
+                    }
+                }
+            });
+            usb_toggle.connect_toggled({
+                let active_tr = active_transport.clone();
+                let settings = app_settings.clone();
+                let persist = persist_settings.clone();
+                let tx = scan_commands_tx.clone();
+                let rerender = rerender_scan_tabs.clone();
+                move |btn| {
+                    if btn.is_active() {
+                        *active_tr.borrow_mut() = "usb".to_string();
+                        settings.borrow_mut().transport = "usb".to_string();
+                        persist();
+                        if let Some(ref f) = *rerender.borrow() {
+                            f();
+                        }
+                        let _ = tx.send(ScanCommand::Refresh);
+                    }
+                }
+            });
+            wifi_toggle.connect_toggled({
+                let active_tr = active_transport.clone();
+                let settings = app_settings.clone();
+                let persist = persist_settings.clone();
+                let tx = scan_commands_tx.clone();
+                let rerender = rerender_scan_tabs.clone();
+                move |btn| {
+                    if btn.is_active() {
+                        *active_tr.borrow_mut() = "wifi".to_string();
+                        settings.borrow_mut().transport = "wifi".to_string();
+                        persist();
+                        if let Some(ref f) = *rerender.borrow() {
+                            f();
+                        }
+                        let _ = tx.send(ScanCommand::ScanWifi);
+                    }
                 }
             });
             scan_wifi_btn.connect_clicked({
@@ -2680,7 +2794,12 @@ fn build_ui(app: &adw::Application) {
         let sel_udid = selected_udid.clone();
         let settings = app_settings.clone();
         let persist = persist_settings.clone();
+        let mirror_active = mirror_active_flag.clone();
         Rc::new(move |udid: String, use_wifi: bool, wifi_ip: Option<String>| {
+            if mirror_active.get() {
+                start_status.set_label("Stop the current mirroring session before starting another.");
+                return;
+            }
             *sel_udid.borrow_mut() = udid.clone();
             settings.borrow_mut().last_selected_udid = udid.clone();
             persist();
@@ -2759,7 +2878,7 @@ fn build_ui(app: &adw::Application) {
         }
     });
 
-    attach_scan_updates(
+    let tab_hook = attach_scan_updates(
         scan_updates_rx,
         window.clone(),
         wizard_hub.clone(),
@@ -2774,10 +2893,16 @@ fn build_ui(app: &adw::Application) {
         scan_commands_tx.clone(),
         selected_udid.clone(),
         active_transport.clone(),
+        mirror_active_flag.clone(),
         app_settings.clone(),
         persist_settings.clone(),
         lang_en_flag.clone(),
     );
+    *rerender_scan_tabs.borrow_mut() = Some(tab_hook);
+
+    let sync_tray_hook: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let preview_for_shortcuts = preview.clone();
+    let frame_pool_for_shortcuts = frame_pool.clone();
 
     match thread::Builder::new()
         .name("iphone-mirror-controller".to_string())
@@ -2794,16 +2919,30 @@ fn build_ui(app: &adw::Application) {
                 let status = mirror_status.clone();
                 let settings = app_settings.clone();
                 let stop_btn = stop_mirror.clone();
+                let restart_btn = restart_mirror_btn.clone();
+                let hw_btns = hardware_buttons.clone();
+                let wake_sw = wake_lock_switch.clone();
+                let mute_sw = mute_switch.clone();
                 let stealth_sw = stealth_quick_switch.clone();
                 let suppress_stealth = suppress_stealth_signal.clone();
                 let actions_tx = device_actions_tx.clone();
                 move |_| {
+                    if !stop_btn.is_sensitive() {
+                        return;
+                    }
+                    stop_btn.set_sensitive(false);
+                    restart_btn.set_sensitive(false);
+                    for b in &hw_btns {
+                        b.set_sensitive(false);
+                    }
+                    wake_sw.set_sensitive(false);
+                    mute_sw.set_sensitive(false);
+                    stealth_sw.set_sensitive(false);
                     suppress_stealth.set(true);
                     stealth_sw.set_active(false);
                     suppress_stealth.set(false);
                     let rs = settings.borrow().restore_steps;
                     let auto_lock = settings.borrow().auto_lock_on_disconnect;
-                    stop_btn.set_sensitive(false);
                     status.set_label(if auto_lock {
                         "Locking iPhone and stopping mirroring..."
                     } else {
@@ -2837,20 +2976,43 @@ fn build_ui(app: &adw::Application) {
                 let status = mirror_status.clone();
                 let settings = app_settings.clone();
                 let pop = unified_popover.clone();
+                let stop_btn = stop_mirror.clone();
+                let restart_btn = restart_mirror_btn.clone();
+                let hw_btns = hardware_buttons.clone();
+                let wake_sw = wake_lock_switch.clone();
+                let mute_sw = mute_switch.clone();
+                let stealth_sw = stealth_quick_switch.clone();
                 move |_| {
                     pop.popdown();
+                    if !restart_btn.is_sensitive() {
+                        return;
+                    }
+                    restart_btn.set_sensitive(false);
+                    stop_btn.set_sensitive(false);
+                    for b in &hw_btns {
+                        b.set_sensitive(false);
+                    }
+                    wake_sw.set_sensitive(false);
+                    mute_sw.set_sensitive(false);
+                    stealth_sw.set_sensitive(false);
                     let rs = settings.borrow().restore_steps;
                     status.set_label("Restarting mirroring session...");
                     let tx_thread = tx.clone();
                     if thread::Builder::new()
                         .name("iphone-restart-prepare".to_string())
                         .spawn(move || {
+                            let _guard = HID_LIFECYCLE_LOCK
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
                             iphone_link_audio::stop_global_pc_audio_bridge();
                             let _ = restore_stealth_dim_before_hid_shutdown(rs);
                             let _ = tx_thread.send(MirrorCommand::Restart);
                         })
                         .is_err()
                     {
+                        let _guard = HID_LIFECYCLE_LOCK
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         iphone_link_audio::stop_global_pc_audio_bridge();
                         let _ = restore_stealth_dim_before_hid_shutdown(rs);
                         let _ = tx.send(MirrorCommand::Restart);
@@ -2901,6 +3063,7 @@ fn build_ui(app: &adw::Application) {
                 mirror_commands_tx.clone(),
                 scan_commands_tx.clone(),
                 wizard_hub.clone(),
+                sync_tray_hook.clone(),
             );
         }
         Err(error) => {
@@ -2912,6 +3075,27 @@ fn build_ui(app: &adw::Application) {
     }
 
     // Handle Global UI Shortcuts (from InputRouter / Keyboard)
+    let (ocr_res_tx, ocr_res_rx) = mpsc::channel::<Result<(bool, String), String>>();
+    register_bg_ui_pump({
+        let status = status_message.clone();
+        let toast = show_toast.clone();
+        move || {
+            while let Ok(res) = ocr_res_rx.try_recv() {
+                match res {
+                    Ok((links_mode, copied)) => {
+                        let ok_msg = if links_mode {
+                            "Links copied from iPhone screen."
+                        } else {
+                            "Screen text copied via offline OCR."
+                        };
+                        set_clipboard_text(&copied, &status, ok_msg);
+                        toast(ok_msg);
+                    }
+                    Err(err) => status.set_label(&err),
+                }
+            }
+        }
+    });
     register_bg_ui_pump({
         let fs_btn = fullscreen_btn.clone();
         let land_btn = landscape_btn.clone();
@@ -2920,15 +3104,90 @@ fn build_ui(app: &adw::Application) {
         let paste = trigger_paste_pc.clone();
         let wake_btn = wake_unlock_btn.clone();
         let stealth_sw = stealth_quick_switch.clone();
+        let wake_lock_sw = wake_lock_switch.clone();
         let status = status_message.clone();
+        let toast = show_toast.clone();
         let dev_tx = device_actions_tx.clone();
         let clip_snap = iphone_clip_snapshot.clone();
+        let pic = preview_for_shortcuts.clone();
+        let ocr_tx = ocr_res_tx.clone();
+        let mirror_active = mirror_active_flag.clone();
+        let frame_pool = frame_pool_for_shortcuts.clone();
         move || {
             while let Ok(cmd) = ui_shortcut_rx.try_recv() {
                 match cmd {
                     UiShortcutCommand::ToggleFullscreen => fs_btn.set_active(!fs_btn.is_active()),
                     UiShortcutCommand::ToggleLandscape => land_btn.set_active(!land_btn.is_active()),
                     UiShortcutCommand::ToggleMute => mute_btn.set_active(!mute_btn.is_active()),
+                    UiShortcutCommand::LockScreen => {
+                        if wake_lock_sw.is_sensitive() {
+                            wake_lock_sw.set_active(true);
+                        } else {
+                            status.set_label("Start a paired mirroring session before locking iPhone.");
+                        }
+                    }
+                    UiShortcutCommand::CopyOcr | UiShortcutCommand::GrabLink => {
+                        let links_mode = matches!(cmd, UiShortcutCommand::GrabLink);
+                        if !mirror_active.get() {
+                            status.set_label("Start mirroring before capturing screen text or links.");
+                            continue;
+                        }
+                        let Some(tex) = pic
+                            .paintable()
+                            .and_then(|p| p.downcast::<gtk::gdk::Texture>().ok())
+                        else {
+                            status.set_label("No rendered video frame available yet.");
+                            continue;
+                        };
+                        let w = tex.width();
+                        let h = tex.height();
+                        if w <= 0 || h <= 0 {
+                            status.set_label("Decoded frame dimensions are empty.");
+                            continue;
+                        }
+                        let stride = (w as usize).saturating_mul(4);
+                        let mut bgra = vec![0u8; stride.saturating_mul(h as usize)];
+                        tex.download(&mut bgra, stride);
+                        let frame = DecodedVideoFrame {
+                            width: w as u32,
+                            height: h as u32,
+                            stride,
+                            bgra,
+                        };
+                        status.set_label(if links_mode {
+                            "Extracting URLs from screen..."
+                        } else {
+                            "Running offline OCR on frame..."
+                        });
+                        let tx = ocr_tx.clone();
+                        let _ = thread::Builder::new()
+                            .name("iphone-ocr-capture".to_string())
+                            .spawn(move || {
+                                let out = if links_mode {
+                                    linux_ocr::extract_text_and_links_for_links(&frame).and_then(|o| {
+                                        if o.links.is_empty() {
+                                            Err("No URLs detected on screen.".to_string())
+                                        } else {
+                                            Ok((true, o.links.join("\n")))
+                                        }
+                                    })
+                                } else {
+                                    linux_ocr::extract_text_and_links(&frame).map(|o| (false, o.text))
+                                };
+                                let _ = tx.send(out);
+                                wake_bg_ui_pumps();
+                            });
+                    }
+                    UiShortcutCommand::ClearCache => {
+                        iphone_link_apple::hid::clear_typed_lines_buffer();
+                        IPHONE_CLIPBOARD_SOURCE_ACTIVE.store(false, Ordering::SeqCst);
+                        clip_snap.borrow_mut().clear();
+                        if let Ok(mut pool) = frame_pool.lock() {
+                            pool.clear();
+                        }
+                        status.set_label("Cleared input, clipboard snapshot, and frame caches.");
+                        toast("Caches cleared.");
+                    }
                     UiShortcutCommand::ToggleKeyboard => {
                         let next = !router.config_snapshot().keyboard_enabled;
                         router.update_config(|c| c.keyboard_enabled = next);
@@ -3034,14 +3293,16 @@ fn build_ui(app: &adw::Application) {
             landscape: landscape_btn.is_active(),
             stealth: stealth_quick_switch.is_active(),
             muted: quick_mute_btn.is_active(),
+            mirror_active: mirror_active_flag.get(),
         },
     ))));
-    let sync_tray_state = {
+    let sync_tray_state: Rc<dyn Fn()> = {
         let tray_host = tray_host.clone();
         let startup_sw = launch_startup_switch.clone();
         let land_btn = landscape_btn.clone();
         let stealth_sw = stealth_quick_switch.clone();
         let mute_btn = quick_mute_btn.clone();
+        let mirror_act = mirror_active_flag.clone();
         Rc::new(move || {
             if let Some(ref host) = *tray_host.borrow() {
                 host.update_state(TrayStateSnapshot {
@@ -3049,10 +3310,12 @@ fn build_ui(app: &adw::Application) {
                     landscape: land_btn.is_active(),
                     stealth: stealth_sw.is_active(),
                     muted: mute_btn.is_active(),
+                    mirror_active: mirror_act.get(),
                 });
             }
         })
     };
+    *sync_tray_hook.borrow_mut() = Some(sync_tray_state.clone());
     {
         let sync = sync_tray_state.clone();
         launch_startup_switch.connect_active_notify(move |_| sync());
@@ -3297,6 +3560,7 @@ static STEALTH_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static WAKE_LOCK_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 static WAKE_LOCK_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MUTE_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+static HID_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 
 #[inline]
 fn next_stealth_op_gen() -> u64 {
@@ -3424,7 +3688,7 @@ fn restore_stealth_dim_before_hid_shutdown(restore_steps: u32) -> Result<(), Str
         return Err("Could not queue iPhone brightness restore over HID.".into());
     }
     if !restored.skipped {
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
@@ -3486,6 +3750,9 @@ fn run_disconnect_hid_prepare(
     restore_steps: u32,
     auto_lock: bool,
 ) -> Result<DisconnectHidOutcome, String> {
+    let _lifecycle_guard = HID_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let hid_active = iphone_link_apple::physical_stream::is_physical_hid_active();
     let stealth_active = iphone_link_apple::hid::is_stealth_dim_active();
     prepare_hid_before_disconnect(
@@ -3503,7 +3770,7 @@ fn run_disconnect_hid_prepare(
                 return Err("Could not auto-lock iPhone over active HID session.".to_string());
             }
             if result.dispatched {
-                thread::sleep(Duration::from_millis(180));
+                thread::sleep(Duration::from_millis(80));
             }
             Ok(result.dispatched)
         },
@@ -3816,6 +4083,7 @@ fn dispatch_mirror_for_device(
     ios_version: &str,
     wifi_ip: Option<String>,
     use_usb: bool,
+    mirror_active: bool,
     start_commands: &Sender<MirrorCommand>,
     start_status: &gtk::Label,
     banner: &gtk::Box,
@@ -3825,11 +4093,19 @@ fn dispatch_mirror_for_device(
     persist_settings: &Rc<dyn Fn()>,
     lang_en: bool,
 ) {
+    if mirror_active {
+        start_status.set_label(if lang_en {
+            "Mirroring is already running."
+        } else {
+            "Mirroring sedang berjalan."
+        });
+        return;
+    }
     *selected_udid.borrow_mut() = udid.to_string();
     app_settings.borrow_mut().last_selected_udid = udid.to_string();
     (persist_settings)();
-    let codec_support = iphone_link_video::linux_decoder::probe_codec_support();
-    if let Some(decision_msg) = evaluate_auto_mirror_prereq(ios_version, &codec_support, lang_en) {
+    let codec_support = iphone_link_video::linux_decoder::probe_codec_support_cached();
+    if let Some(decision_msg) = evaluate_auto_mirror_prereq(ios_version, codec_support, lang_en) {
         banner_label.set_label(&decision_msg);
         banner.set_visible(true);
         start_status.set_label(&decision_msg);
@@ -3867,21 +4143,50 @@ fn attach_scan_updates(
     scan_commands: Sender<ScanCommand>,
     selected_udid: Rc<RefCell<String>>,
     active_transport: Rc<RefCell<String>>,
+    mirror_active: Rc<Cell<bool>>,
     app_settings: Rc<RefCell<LinuxSettings>>,
     persist_settings: Rc<dyn Fn()>,
     lang_en: Rc<Cell<bool>>,
-) {
-    register_bg_ui_pump(move || {
-        let mut latest = None;
-        while let Ok(update) = updates.try_recv() {
-            latest = Some(update);
-        }
-        if let Some(update) = latest {
+) -> Rc<dyn Fn()> {
+    let last_snapshot: Rc<RefCell<Option<Result<(Vec<DeviceSummary>, Option<String>), String>>>> =
+        Rc::new(RefCell::new(None));
+
+    let render_snapshot: Rc<dyn Fn()> = {
+        let snap_slot = last_snapshot.clone();
+        let window = window.clone();
+        let wizard_hub = wizard_hub.clone();
+        let stack = stack.clone();
+        let status_page = status_page.clone();
+        let list = list.clone();
+        let anti_blank_banner = anti_blank_banner.clone();
+        let anti_blank_label = anti_blank_label.clone();
+        let message = message.clone();
+        let mirror_status = mirror_status.clone();
+        let mirror_commands = mirror_commands.clone();
+        let scan_commands = scan_commands.clone();
+        let selected_udid = selected_udid.clone();
+        let active_transport = active_transport.clone();
+        let mirror_active = mirror_active.clone();
+        let app_settings = app_settings.clone();
+        let persist_settings = persist_settings.clone();
+        let lang_en = lang_en.clone();
+        Rc::new(move || {
+            let guard = snap_slot.borrow();
+            let Some(ref update) = *guard else {
+                return;
+            };
             let en = lang_en.get();
+            let wifi_tab = active_transport.borrow().as_str() == "wifi";
             match update {
                 Ok((devices, Some(usbmux_err))) if devices.is_empty() => {
                     wizard_hub.update_devices(Vec::new());
-                    status_page.set_title(if en {
+                    status_page.set_title(if wifi_tab {
+                        if en {
+                            "No saved Wi-Fi devices"
+                        } else {
+                            "Belum ada perangkat Wi-Fi tersimpan"
+                        }
+                    } else if en {
                         "usbmuxd unreachable"
                     } else {
                         "usbmuxd tidak terjangkau"
@@ -3903,21 +4208,34 @@ fn attach_scan_updates(
                 }
                 Ok((devices, _)) if devices.is_empty() => {
                     wizard_hub.update_devices(Vec::new());
-                    status_page.set_title(if en {
-                        "Connect your iPhone"
+                    if wifi_tab {
+                        status_page.set_title(if en {
+                            "No paired Wi-Fi devices"
+                        } else {
+                            "Belum ada perangkat Wi-Fi terpasang"
+                        });
+                        status_page.set_description(Some(if en {
+                            "Connect via USB first or click Add Device to enable wireless Wi-Fi mirroring."
+                        } else {
+                            "Sambungkan via USB terlebih dahulu atau klik Tambah untuk mengatur mirroring Wi-Fi."
+                        }));
                     } else {
-                        "Hubungkan iPhone Anda"
-                    });
-                    status_page.set_description(Some(if en {
-                        "Connect via USB, unlock it, and approve Trust This Computer — or pair over USB for Wi-Fi mirroring."
-                    } else {
-                        "Sambungkan via USB, buka kunci, dan ketuk Percayai Komputer Ini — atau pasangkan USB untuk mirroring Wi-Fi."
-                    }));
+                        status_page.set_title(if en {
+                            "Connect your iPhone"
+                        } else {
+                            "Hubungkan iPhone Anda"
+                        });
+                        status_page.set_description(Some(if en {
+                            "Connect via USB, unlock it, and approve Trust This Computer — or switch to the Wi-Fi tab."
+                        } else {
+                            "Sambungkan via USB, buka kunci, dan ketuk Percayai Komputer Ini — atau pindah ke tab Wi-Fi."
+                        }));
+                    }
                     stack.set_visible_child_name("status");
                     message.set_label(if en {
-                        "No iPhones found. Checking automatically."
+                        "No iPhones found for this transport."
                     } else {
-                        "iPhone belum ditemukan. Memeriksa otomatis."
+                        "Belum ada iPhone ditemukan pada tab ini."
                     });
                 }
                 Ok((devices, usbmux_err)) => {
@@ -3944,10 +4262,60 @@ fn attach_scan_updates(
                             *selected_udid.borrow_mut() = first_paired.udid.clone();
                         }
                     }
-                    for device in &devices {
-                        let prefer_wifi = active_transport.borrow().as_str() == "wifi"
-                            || device.connection == "Wi-Fi";
+
+                    let filtered: Vec<&DeviceSummary> = devices
+                        .iter()
+                        .filter(|d| {
+                            if wifi_tab {
+                                d.wifi_paired || d.connection == "Wi-Fi" || d.wifi_ip.is_some()
+                            } else {
+                                d.connection == "USB"
+                            }
+                        })
+                        .collect();
+
+                    if filtered.is_empty() {
+                        if wifi_tab {
+                            status_page.set_title(if en {
+                                "No paired Wi-Fi iPhone"
+                            } else {
+                                "Belum ada iPhone Wi-Fi terpasang"
+                            });
+                            status_page.set_description(Some(if en {
+                                "Plug in via USB and click Pair USB or open Add Device to configure Wi-Fi."
+                            } else {
+                                "Colokkan USB lalu klik Atur USB atau buka Tambah untuk mengatur Wi-Fi."
+                            }));
+                        } else {
+                            status_page.set_title(if en {
+                                "No iPhone connected via USB"
+                            } else {
+                                "Tidak ada iPhone terhubung via USB"
+                            });
+                            status_page.set_description(Some(if en {
+                                "Plug in your USB cable or switch to the Wi-Fi tab for paired wireless devices."
+                            } else {
+                                "Colokkan kabel USB atau pindah ke tab Wi-Fi untuk perangkat nirkabel tersimpan."
+                            }));
+                        }
+                        stack.set_visible_child_name("status");
+                        message.set_label(if wifi_tab {
+                            if en {
+                                "No Wi-Fi devices configured yet."
+                            } else {
+                                "Belum ada perangkat Wi-Fi terpasang."
+                            }
+                        } else if en {
+                            "Waiting for USB iPhone."
+                        } else {
+                            "Menunggu iPhone USB."
+                        });
+                        return;
+                    }
+
+                    for &device in &filtered {
                         let short_id: String = device.udid.chars().take(8).collect();
+                        let mode_badge = if wifi_tab { "Wi-Fi" } else { device.connection };
                         let subtitle = if !device.paired {
                             format!("{short_id} • Unlock iPhone and approve pairing")
                         } else if let Some(ref ip) = device.wifi_ip {
@@ -3963,7 +4331,7 @@ fn attach_scan_updates(
                             format!("{} • {} • Paired", device.model, short_id)
                         };
                         let row = adw::ActionRow::builder()
-                            .title(escape_adw(&format!("{} ({})", device.name, device.connection)))
+                            .title(escape_adw(&format!("{} ({mode_badge})", device.name)))
                             .subtitle(escape_adw(&subtitle))
                             .build();
                         row.add_prefix(&gtk::Image::from_icon_name(if device.paired {
@@ -3984,17 +4352,22 @@ fn attach_scan_updates(
                             let udid = device.udid.clone();
                             let ios_version = device.ios_version.clone();
                             let wifi_ip = device.wifi_ip.clone();
-                            let is_usb = device.connection == "USB" && !prefer_wifi;
+                            let dev_conn = device.connection;
+                            let active_tr = active_transport.clone();
+                            let mirror_act = mirror_active.clone();
                             let sel_udid = selected_udid.clone();
                             let settings = app_settings.clone();
                             let persist = persist_settings.clone();
                             let lang = lang_en.clone();
                             move |_| {
+                                let is_usb =
+                                    dev_conn == "USB" && active_tr.borrow().as_str() != "wifi";
                                 dispatch_mirror_for_device(
                                     &udid,
                                     &ios_version,
                                     wifi_ip.clone(),
                                     is_usb,
+                                    mirror_act.get(),
                                     &start_commands,
                                     &start_status,
                                     &banner,
@@ -4025,13 +4398,14 @@ fn attach_scan_updates(
                             .build();
 
                         let make_menu_item = |label: &str, sensitive: bool, destructive: bool| {
-                            let b = gtk::Button::with_label(label);
+                            let lbl = gtk::Label::new(Some(label));
+                            lbl.set_halign(gtk::Align::Start);
+                            lbl.set_xalign(0.0);
+                            lbl.set_hexpand(true);
+                            let b = gtk::Button::builder().child(&lbl).build();
                             b.add_css_class("flat");
+                            b.add_css_class("gnome51-menu-btn");
                             b.set_halign(gtk::Align::Fill);
-                            if let Some(child) = b.child().and_then(|c| c.downcast::<gtk::Label>().ok())
-                            {
-                                child.set_xalign(0.0);
-                            }
                             if destructive {
                                 b.add_css_class("destructive-action");
                             }
@@ -4052,6 +4426,7 @@ fn attach_scan_updates(
                             let banner_label = anti_blank_label.clone();
                             let udid = device.udid.clone();
                             let ios_version = device.ios_version.clone();
+                            let mirror_act = mirror_active.clone();
                             let sel_udid = selected_udid.clone();
                             let settings = app_settings.clone();
                             let persist = persist_settings.clone();
@@ -4063,6 +4438,7 @@ fn attach_scan_updates(
                                     &ios_version,
                                     None,
                                     true,
+                                    mirror_act.get(),
                                     &start_commands,
                                     &start_status,
                                     &banner,
@@ -4090,6 +4466,7 @@ fn attach_scan_updates(
                             let udid = device.udid.clone();
                             let ios_version = device.ios_version.clone();
                             let wifi_ip = device.wifi_ip.clone();
+                            let mirror_act = mirror_active.clone();
                             let sel_udid = selected_udid.clone();
                             let settings = app_settings.clone();
                             let persist = persist_settings.clone();
@@ -4101,6 +4478,7 @@ fn attach_scan_updates(
                                     &ios_version,
                                     wifi_ip.clone(),
                                     false,
+                                    mirror_act.get(),
                                     &start_commands,
                                     &start_status,
                                     &banner,
@@ -4142,7 +4520,9 @@ fn attach_scan_updates(
 
                         let forget_item = make_menu_item(
                             device_manager::tr(en, "Forget Device...", "Hapus Perangkat..."),
-                            device.wifi_paired || device.wifi_ip.is_some() || device.connection == "Wi-Fi",
+                            device.wifi_paired
+                                || device.wifi_ip.is_some()
+                                || device.connection == "Wi-Fi",
                             true,
                         );
                         if !device.wifi_paired && device.wifi_ip.is_none() && device.connection != "Wi-Fi" {
@@ -4224,16 +4604,10 @@ fn attach_scan_updates(
                         list.append(&row);
                     }
                     stack.set_visible_child_name("devices");
-                    if usbmux_err.is_some() {
-                        message.set_label(&format!(
-                            "{} Wi-Fi device(s) ready.",
-                            devices.len()
-                        ));
+                    if usbmux_err.is_some() || wifi_tab {
+                        message.set_label(&format!("{} Wi-Fi device(s) ready.", filtered.len()));
                     } else {
-                        message.set_label(&format!(
-                            "{} device(s) found.",
-                            devices.len()
-                        ));
+                        message.set_label(&format!("{} USB device(s) ready.", filtered.len()));
                     }
                 }
                 Err(error) => {
@@ -4243,8 +4617,25 @@ fn attach_scan_updates(
                     message.set_label(&error);
                 }
             }
+        })
+    };
+
+    register_bg_ui_pump({
+        let snap_slot = last_snapshot.clone();
+        let render = render_snapshot.clone();
+        move || {
+            let mut latest = None;
+            while let Ok(update) = updates.try_recv() {
+                latest = Some(update);
+            }
+            if let Some(update) = latest {
+                *snap_slot.borrow_mut() = Some(update);
+                render();
+            }
         }
     });
+
+    render_snapshot
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4292,6 +4683,7 @@ fn attach_mirror_updates(
     mirror_commands: Sender<MirrorCommand>,
     scan_commands: Sender<ScanCommand>,
     wizard_hub: device_manager::DeviceWizardHub,
+    sync_tray_hook: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
 ) {
     let mut mirror_active = false;
     let mut first_frame_seen = false;
@@ -4310,6 +4702,39 @@ fn attach_mirror_updates(
     let first_frame_shared = Rc::new(Cell::new(false));
     let first_frame_for_pump = first_frame_shared.clone();
     let first_frame_for_timer = first_frame_shared.clone();
+    let watchdog_running = Rc::new(Cell::new(false));
+
+    let ensure_watchdog_running = {
+        let active_flag = mirror_active_watch.clone();
+        let first_frame_ref = first_frame_for_timer.clone();
+        let running = watchdog_running.clone();
+        Rc::new(move || {
+            if running.replace(true) {
+                return;
+            }
+            let active = active_flag.clone();
+            let first = first_frame_ref.clone();
+            let running_flag = running.clone();
+            let mut idle_ticks = 0u8;
+            gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
+                if !active.get() {
+                    running_flag.set(false);
+                    return gtk::glib::ControlFlow::Break;
+                }
+                let should_pump = if first.get() {
+                    idle_ticks = idle_ticks.wrapping_add(1) % 4;
+                    idle_ticks == 0
+                } else {
+                    idle_ticks = 0;
+                    true
+                };
+                if should_pump {
+                    pump_mirror_ui_thread_local();
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        })
+    };
 
     let sync_window_to_stage = |win: &adw::ApplicationWindow,
                                  aspect_box: &gtk::AspectFrame,
@@ -4396,8 +4821,12 @@ fn attach_mirror_updates(
                     let startup_aspect = {
                         let (_, _, model, _) =
                             iphone_link_apple::physical_stream::active_session_device_identity();
-                        iphone_link_apple::models::native_screen_aspect_for_model(&model)
-                            .unwrap_or(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO)
+                        let detected = iphone_link_apple::models::native_screen_aspect_for_model(&model)
+                            .unwrap_or(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO);
+                        gnome51_ui::resolve_profile_aspect_ratio(
+                            &app_settings.borrow().device_profile,
+                            detected,
+                        )
                     };
                     stage_aspect.set_ratio(startup_aspect as f32);
                     stage_aspect.set_visible(true);
@@ -4418,6 +4847,10 @@ fn attach_mirror_updates(
                     wake_lock_switch.set_sensitive(true);
                     mute_switch.set_sensitive(true);
                     stealth_quick_switch.set_sensitive(true);
+                    if let Some(ref sync) = *sync_tray_hook.borrow() {
+                        sync();
+                    }
+                    ensure_watchdog_running();
                     let short = udid.chars().take(8).collect::<String>();
                     conn_title.set_label(&format!("Connecting to {short}"));
                     conn_detail.set_label("Waiting for secure device handshake...");
@@ -4463,12 +4896,16 @@ fn attach_mirror_updates(
                     stop_button.set_visible(false);
                     more_controls_section.set_visible(false);
                     restart_button.set_sensitive(false);
+                    let idle_aspect = gnome51_ui::resolve_profile_aspect_ratio(
+                        &app_settings.borrow().device_profile,
+                        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+                    );
                     stage_aspect.set_visible(false);
-                    stage_aspect.set_ratio(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO as f32);
+                    stage_aspect.set_ratio(idle_aspect as f32);
                     sync_window_to_stage(
                         &window,
                         &stage_aspect,
-                        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+                        idle_aspect,
                         false,
                         &mut last_applied_win_size,
                     );
@@ -4494,6 +4931,9 @@ fn attach_mirror_updates(
                     picture.set_paintable(gtk::gdk::Paintable::NONE);
                     if let Ok(mut f) = latest_frame.lock() {
                         *f = None;
+                    }
+                    if let Some(ref sync) = *sync_tray_hook.borrow() {
+                        sync();
                     }
                     mirror_status.set_label("Mirroring stopped.");
                     message.set_label("Mirroring stopped.");
@@ -4544,12 +4984,16 @@ fn attach_mirror_updates(
                     stop_button.set_sensitive(false);
                     stop_button.set_visible(false);
                     more_controls_section.set_visible(false);
+                    let idle_aspect = gnome51_ui::resolve_profile_aspect_ratio(
+                        &app_settings.borrow().device_profile,
+                        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+                    );
                     stage_aspect.set_visible(false);
-                    stage_aspect.set_ratio(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO as f32);
+                    stage_aspect.set_ratio(idle_aspect as f32);
                     sync_window_to_stage(
                         &window,
                         &stage_aspect,
-                        gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO,
+                        idle_aspect,
                         false,
                         &mut last_applied_win_size,
                     );
@@ -4574,6 +5018,9 @@ fn attach_mirror_updates(
                     picture.set_paintable(gtk::gdk::Paintable::NONE);
                     if let Ok(mut f) = latest_frame.lock() {
                         *f = None;
+                    }
+                    if let Some(ref sync) = *sync_tray_hook.borrow() {
+                        sync();
                     }
                     mirror_status.set_label(&error);
                     message.set_label(&error);
@@ -4817,8 +5264,10 @@ fn attach_mirror_updates(
                 g.crop_right = cr;
             }
             if rendered.width > 0 && rendered.height > 0 {
-                let ratio_f64 =
-                    (f64::from(rendered.width) / f64::from(rendered.height)).clamp(0.35, 2.5);
+                let ratio_f64 = gnome51_ui::resolve_profile_aspect_ratio(
+                    &app_settings.borrow().device_profile,
+                    (f64::from(rendered.width) / f64::from(rendered.height)).clamp(0.35, 2.5),
+                );
                 if last_synced_stage_aspect.is_none_or(|prev| (prev - ratio_f64).abs() > 0.002) {
                     last_synced_stage_aspect = Some(ratio_f64);
                     stage_aspect.set_ratio(ratio_f64 as f32);
@@ -4854,28 +5303,8 @@ fn attach_mirror_updates(
     if let Ok(mut pump) = pump_cb.try_borrow_mut() {
         (pump)();
     }
-    let mut idle_ticks = 0u8;
-    gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
-        if mirror_active_watch.get() {
-            // While waiting for the first frame, tick every 250ms for smooth handshake stage UI.
-            // Once video is flowing, incoming frames already drive UI updates, so 1s fallback suffices.
-            let should_pump = if first_frame_for_timer.get() {
-                idle_ticks = idle_ticks.wrapping_add(1) % 4;
-                idle_ticks == 0
-            } else {
-                idle_ticks = 0;
-                true
-            };
-            if should_pump {
-                if let Ok(mut pump) = pump_cb.try_borrow_mut() {
-                    (pump)();
-                }
-            }
-        } else {
-            idle_ticks = 0;
-        }
-        gtk::glib::ControlFlow::Continue
-    });
+    let _ = first_frame_for_timer;
+    let _ = mirror_active_watch;
 }
 
 struct MirrorSession {
