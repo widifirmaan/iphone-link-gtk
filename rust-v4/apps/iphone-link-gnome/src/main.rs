@@ -232,7 +232,8 @@ fn run_device_check() -> i32 {
         }
     };
 
-    match runtime.block_on(scan_devices_with_probe(false)) {
+    let mut empty_cache = std::collections::HashMap::new();
+    match runtime.block_on(scan_devices_with_probe(false, true, &mut empty_cache)) {
         Ok((devices, usbmux_err)) => {
             if devices.is_empty() {
                 if let Some(err) = usbmux_err {
@@ -292,6 +293,7 @@ fn build_ui(app: &adw::Application) {
     let active_transport: Rc<RefCell<String>> =
         Rc::new(RefCell::new(app_settings.borrow().transport.clone()));
     let mirror_active_flag = Rc::new(Cell::new(false));
+    let mirror_active_shared = Arc::new(AtomicBool::new(false));
     let cross_shortcuts_flag = Rc::new(Cell::new(app_settings.borrow().cross_platform_shortcuts));
     let paste_pc_flag = Rc::new(Cell::new(app_settings.borrow().paste_pc_clipboard));
     let close_to_tray_flag = Rc::new(Cell::new(app_settings.borrow().close_to_tray));
@@ -2484,9 +2486,10 @@ fn build_ui(app: &adw::Application) {
     let (scan_updates_tx, scan_updates_rx) = mpsc::channel();
     let (scan_commands_tx, scan_commands_rx) = mpsc::channel();
     let close_scan_commands = scan_commands_tx.clone();
+    let scan_mirror_active = mirror_active_shared.clone();
     match thread::Builder::new()
         .name("iphone-usbmux-scan".to_string())
-        .spawn(move || scan_loop(scan_updates_tx, scan_commands_rx))
+        .spawn(move || scan_loop(scan_updates_tx, scan_commands_rx, scan_mirror_active))
     {
         Ok(_) => {
             refresh_devices_btn.connect_clicked({
@@ -2698,6 +2701,7 @@ fn build_ui(app: &adw::Application) {
                 views.clone(),
                 pathbar_box.clone(),
                 mirror_active_flag.clone(),
+                mirror_active_shared.clone(),
                 frame_geometry.clone(),
                 app_settings.clone(),
                 display_rotation_deg.clone(),
@@ -2829,33 +2833,11 @@ fn build_ui(app: &adw::Application) {
         }
     });
 
-    // Stealth Dim Idle Keep-Awake Pulse (every 5s while mirroring is live and screen is dimmed)
-    gtk::glib::timeout_add_local(Duration::from_secs(5), {
-        let active_flag = mirror_active_flag.clone();
-        move || {
-            if active_flag.get() && iphone_link_apple::physical_stream::is_physical_hid_active() {
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
-                if let Some(steps) =
-                    iphone_link_apple::hid::check_and_build_idle_keep_awake_pulse(now_secs)
-                {
-                    let _ = thread::Builder::new()
-                        .name("iphone-keep-awake".to_string())
-                        .spawn(move || {
-                            let _ = iphone_link_apple::hid::dispatch_physical_key_steps_nonblocking(&steps);
-                        });
-                }
-            }
-            gtk::glib::ControlFlow::Continue
-        }
-    });
-
-    // System Tray (StatusNotifierItem via D-Bus)
+    // System Tray (StatusNotifierItem via D-Bus, event-driven without periodic polling)
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     let tray_host = Rc::new(RefCell::new(Some(LinuxTrayHost::start(
         tray_tx,
+        wake_bg_ui_pumps,
         TrayStateSnapshot {
             startup: launch_startup_switch.is_active(),
             landscape: landscape_btn.is_active(),
@@ -2863,7 +2845,40 @@ fn build_ui(app: &adw::Application) {
             muted: quick_mute_btn.is_active(),
         },
     ))));
-    gtk::glib::timeout_add_local(Duration::from_millis(400), {
+    let sync_tray_state = {
+        let tray_host = tray_host.clone();
+        let startup_sw = launch_startup_switch.clone();
+        let land_btn = landscape_btn.clone();
+        let stealth_btn = stealth_quick_btn.clone();
+        let mute_btn = quick_mute_btn.clone();
+        Rc::new(move || {
+            if let Some(ref host) = *tray_host.borrow() {
+                host.update_state(TrayStateSnapshot {
+                    startup: startup_sw.is_active(),
+                    landscape: land_btn.is_active(),
+                    stealth: stealth_btn.is_active(),
+                    muted: mute_btn.is_active(),
+                });
+            }
+        })
+    };
+    {
+        let sync = sync_tray_state.clone();
+        launch_startup_switch.connect_active_notify(move |_| sync());
+    }
+    {
+        let sync = sync_tray_state.clone();
+        landscape_btn.connect_toggled(move |_| sync());
+    }
+    {
+        let sync = sync_tray_state.clone();
+        stealth_quick_btn.connect_toggled(move |_| sync());
+    }
+    {
+        let sync = sync_tray_state.clone();
+        quick_mute_btn.connect_toggled(move |_| sync());
+    }
+    register_bg_ui_pump({
         let win = window.clone();
         let startup_sw = launch_startup_switch.clone();
         let land_btn = landscape_btn.clone();
@@ -2871,9 +2886,11 @@ fn build_ui(app: &adw::Application) {
         let mute_btn = quick_mute_btn.clone();
         let check_upd = trigger_update_check.clone();
         let quitting = quitting_flag.clone();
-        let tray_host = tray_host.clone();
+        let sync = sync_tray_state.clone();
         move || {
+            let mut handled_any = false;
             while let Ok(ev) = tray_rx.try_recv() {
+                handled_any = true;
                 match ev {
                     TrayEvent::ToggleWindow => {
                         if win.is_visible() {
@@ -2896,15 +2913,9 @@ fn build_ui(app: &adw::Application) {
                     }
                 }
             }
-            if let Some(ref host) = *tray_host.borrow() {
-                host.update_state(TrayStateSnapshot {
-                    startup: startup_sw.is_active(),
-                    landscape: land_btn.is_active(),
-                    stealth: stealth_btn.is_active(),
-                    muted: mute_btn.is_active(),
-                });
+            if handled_any {
+                sync();
             }
-            gtk::glib::ControlFlow::Continue
         }
     });
 
@@ -3224,6 +3235,7 @@ fn run_disconnect_hid_prepare(
 fn scan_loop(
     updates: Sender<Result<(Vec<DeviceSummary>, Option<String>), String>>,
     commands: Receiver<ScanCommand>,
+    mirror_active: Arc<AtomicBool>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3240,11 +3252,21 @@ fn scan_loop(
     };
 
     let mut probe_wifi_next = false;
+    let mut bypass_info_cache = true;
+    let mut info_cache: std::collections::HashMap<String, (bool, iphone_link_apple::link::Info)> =
+        std::collections::HashMap::new();
     loop {
         let probe_now = probe_wifi_next;
+        let refresh_now = bypass_info_cache;
         probe_wifi_next = false;
+        bypass_info_cache = false;
         let result = runtime.block_on(async {
-            match tokio::time::timeout(Duration::from_secs(4), scan_devices_with_probe(probe_now)).await {
+            match tokio::time::timeout(
+                Duration::from_secs(4),
+                scan_devices_with_probe(probe_now, refresh_now, &mut info_cache),
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => Err("Timed out querying devices".to_string()),
             }
@@ -3254,16 +3276,35 @@ fn scan_loop(
         }
         wake_bg_ui_pumps();
 
-        match commands.recv_timeout(Duration::from_secs(4)) {
-            Ok(ScanCommand::Refresh) | Err(RecvTimeoutError::Timeout) => {}
-            Ok(ScanCommand::ScanWifi) => probe_wifi_next = true,
-            Ok(ScanCommand::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+        loop {
+            match commands.recv_timeout(Duration::from_secs(6)) {
+                Ok(ScanCommand::Refresh) => {
+                    bypass_info_cache = true;
+                    break;
+                }
+                Ok(ScanCommand::ScanWifi) => {
+                    probe_wifi_next = true;
+                    bypass_info_cache = true;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Suspend periodic usbmuxd + TLS Lockdown probing while mirroring is live
+                    // to avoid waking iPhone lockdownd/Wi-Fi or burning host/device CPU.
+                    if mirror_active.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    break;
+                }
+                Ok(ScanCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 }
 
 async fn scan_devices_with_probe(
     probe_wifi: bool,
+    bypass_cache: bool,
+    info_cache: &mut std::collections::HashMap<String, (bool, iphone_link_apple::link::Info)>,
 ) -> Result<(Vec<DeviceSummary>, Option<String>), String> {
     let mut summaries = Vec::new();
     let mut seen_usb_udids = std::collections::HashSet::new();
@@ -3296,15 +3337,32 @@ async fn scan_devices_with_probe(
                         .unwrap_or(false)
                         || connection == "Wi-Fi";
                     let info = if paired {
-                        tokio::time::timeout(
-                            Duration::from_secs(2),
-                            iphone_link_apple::link::info(&device.udid),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default()
+                        let cached = (!bypass_cache)
+                            .then(|| info_cache.get(&device.udid))
+                            .flatten()
+                            .filter(|(cp, ci)| {
+                                *cp == paired
+                                    && (!ci.product_type.is_empty() || !ci.name.is_empty())
+                            })
+                            .map(|(_, ci)| ci.clone());
+                        if let Some(ci) = cached {
+                            ci
+                        } else {
+                            let fetched = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                iphone_link_apple::link::info(&device.udid),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                            if !fetched.product_type.is_empty() || !fetched.name.is_empty() {
+                                info_cache.insert(device.udid.clone(), (paired, fetched.clone()));
+                            }
+                            fetched
+                        }
                     } else {
+                        info_cache.remove(&device.udid);
                         iphone_link_apple::link::Info::default()
                     };
                     let model = if info.product_type.is_empty() {
@@ -3353,6 +3411,7 @@ async fn scan_devices_with_probe(
             usbmux_error = Some(format!("Cannot connect to usbmuxd: {error}"));
         }
     }
+    info_cache.retain(|udid, _| seen_usb_udids.contains(udid));
 
     // Merge saved RemotePairing Wi-Fi devices so wireless iPhones remain visible without USB/usbmuxd.
     let wifi_records = iphone_link_apple::wifi::all_records();
@@ -3727,6 +3786,7 @@ fn attach_mirror_updates(
     views: gtk::Stack,
     pathbar_box: gtk::Box,
     mirror_active_flag: Rc<Cell<bool>>,
+    mirror_active_shared: Arc<AtomicBool>,
     frame_geometry: Arc<Mutex<FrameGeometry>>,
     app_settings: Rc<RefCell<LinuxSettings>>,
     display_rotation_deg: Rc<Cell<u16>>,
@@ -3757,6 +3817,9 @@ fn attach_mirror_updates(
     let pending_auto_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let wake_for_pump = mirror_ui_wake.clone();
     let mirror_active_watch = mirror_active_flag.clone();
+    let first_frame_shared = Rc::new(Cell::new(false));
+    let first_frame_for_pump = first_frame_shared.clone();
+    let first_frame_for_timer = first_frame_shared.clone();
 
     let sync_window_to_stage = |win: &adw::ApplicationWindow,
                                  aspect_box: &gtk::AspectFrame,
@@ -3832,6 +3895,8 @@ fn attach_mirror_updates(
                     landscape_btn.set_active(false);
                     suppress_landscape_signal.set(false);
                     mirror_active_flag.set(true);
+                    mirror_active_shared.store(true, Ordering::Release);
+                    first_frame_for_pump.set(false);
                     preserve_error_message = false;
                     let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(true);
@@ -3907,6 +3972,9 @@ fn attach_mirror_updates(
                     landscape_btn.set_active(false);
                     suppress_landscape_signal.set(false);
                     mirror_active_flag.set(false);
+                    mirror_active_shared.store(false, Ordering::Release);
+                    first_frame_for_pump.set(false);
+                    let _ = scan_commands.send(ScanCommand::Refresh);
                     preserve_error_message = false;
                     let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(false);
@@ -3983,6 +4051,8 @@ fn attach_mirror_updates(
                     running_since_without_frame = None;
                     last_synced_stage_aspect = None;
                     mirror_active_flag.set(false);
+                    mirror_active_shared.store(false, Ordering::Release);
+                    first_frame_for_pump.set(false);
                     preserve_error_message = false;
                     let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(false);
@@ -4201,6 +4271,7 @@ fn attach_mirror_updates(
             preserve_error_message = false;
             if !first_frame_seen {
                 first_frame_seen = true;
+                first_frame_for_pump.set(true);
                 connecting_card.set_visible(false);
                 anti_blank_banner.set_visible(false);
             }
@@ -4304,11 +4375,25 @@ fn attach_mirror_updates(
     if let Ok(mut pump) = pump_cb.try_borrow_mut() {
         (pump)();
     }
+    let mut idle_ticks = 0u8;
     gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
         if mirror_active_watch.get() {
-            if let Ok(mut pump) = pump_cb.try_borrow_mut() {
-                (pump)();
+            // While waiting for the first frame, tick every 250ms for smooth handshake stage UI.
+            // Once video is flowing, incoming frames already drive UI updates, so 1s fallback suffices.
+            let should_pump = if first_frame_for_timer.get() {
+                idle_ticks = idle_ticks.wrapping_add(1) % 4;
+                idle_ticks == 0
+            } else {
+                idle_ticks = 0;
+                true
+            };
+            if should_pump {
+                if let Ok(mut pump) = pump_cb.try_borrow_mut() {
+                    (pump)();
+                }
             }
+        } else {
+            idle_ticks = 0;
         }
         gtk::glib::ControlFlow::Continue
     });
@@ -4445,33 +4530,40 @@ fn mirror_loop(
     let mut session: Option<MirrorSession> = None;
     let mut last_target: Option<LastMirrorTarget> = None;
     loop {
-        let command = match commands.recv_timeout(Duration::from_millis(250)) {
-            Ok(command) => command,
-            Err(RecvTimeoutError::Timeout) => {
-                if session.is_some() && mirror::current_screen_phase() == "error" {
-                    let status = mirror::global_screen_status_json();
-                    let detail = serde_json::from_str::<serde_json::Value>(&status)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("error")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| "The iPhone mirror session failed.".to_string());
-                    if let Some(active) = session.take() {
-                        stop_mirror_session(active);
+        let command = if session.is_some() {
+            match commands.recv_timeout(Duration::from_millis(250)) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    if mirror::current_screen_phase() == "error" {
+                        let status = mirror::global_screen_status_json();
+                        let detail = serde_json::from_str::<serde_json::Value>(&status)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("error")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or_else(|| "The iPhone mirror session failed.".to_string());
+                        if let Some(active) = session.take() {
+                            stop_mirror_session(active);
+                        }
+                        send_mirror_update(
+                            &updates,
+                            &ui_wake,
+                            MirrorUpdate::Failed(format!("Mirroring failed: {detail}")),
+                        );
                     }
-                    send_mirror_update(
-                        &updates,
-                        &ui_wake,
-                        MirrorUpdate::Failed(format!("Mirroring failed: {detail}")),
-                    );
+                    continue;
                 }
-                continue;
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+        } else {
+            match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            }
         };
         let mut pending = Some(command);
         while let Some(cmd) = pending.take() {

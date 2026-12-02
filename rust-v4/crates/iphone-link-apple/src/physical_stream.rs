@@ -836,6 +836,38 @@ fn noop_waker() -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) }
 }
 
+/// Waker that bridges Tokio's async socket reactor (such as USB `CoreDeviceProxy` streams)
+/// directly to Linux `TunnelWakeFd` (`eventfd`), waking `libc::poll` in `< 0.1 ms`.
+#[cfg(target_os = "linux")]
+fn tunnel_wake_waker(wake: Arc<TunnelWakeFd>) -> Waker {
+    unsafe fn clone_raw(ptr: *const ()) -> RawWaker {
+        let arc = Arc::from_raw(ptr.cast::<TunnelWakeFd>());
+        let cloned = Arc::clone(&arc);
+        let _ = Arc::into_raw(arc);
+        RawWaker::new(Arc::into_raw(cloned).cast::<()>(), &VT)
+    }
+    unsafe fn wake_raw(ptr: *const ()) {
+        let arc = Arc::from_raw(ptr.cast::<TunnelWakeFd>());
+        arc.notify();
+    }
+    unsafe fn wake_by_ref_raw(ptr: *const ()) {
+        let arc = Arc::from_raw(ptr.cast::<TunnelWakeFd>());
+        arc.notify();
+        let _ = Arc::into_raw(arc);
+    }
+    unsafe fn drop_raw(ptr: *const ()) {
+        drop(Arc::from_raw(ptr.cast::<TunnelWakeFd>()));
+    }
+    static VT: RawWakerVTable = RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+    let raw = Arc::into_raw(wake).cast::<()>();
+    unsafe { Waker::from_raw(RawWaker::new(raw, &VT)) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tunnel_wake_waker(_wake: Arc<TunnelWakeFd>) -> Waker {
+    noop_waker()
+}
+
 /// Power/Lock (`0x0C, 0x0030`) hold duration clamp (`480..=520 ms`): calibrated 0.5 s iOS
 /// SpringBoard sleep hold (passes bounce threshold cleanly while staying well under 1.0 s Siri).
 pub fn clamp_power_lock_hold_ms(hold_ms: u64) -> u64 {
@@ -1230,6 +1262,7 @@ struct CdTunnelRouter {
     tx_pkt: WakeTx,
     tx_flush_req: Arc<AtomicU64>,
     tx_flush_ack: Arc<AtomicU64>,
+    tx_flush_notify: Arc<tokio::sync::Notify>,
     tcp_routes: TcpRoutes,
     next_ephemeral: AtomicU16,
     stop_pump: Arc<AtomicBool>,
@@ -1240,6 +1273,7 @@ impl Drop for CdTunnelRouter {
     fn drop(&mut self) {
         self.stop_pump.store(true, Ordering::SeqCst);
         self.tx_pkt.notify();
+        self.tx_flush_notify.notify_waiters();
         let drained: Vec<TcpRouteEntry> = self
             .tcp_routes
             .lock()
@@ -1263,12 +1297,18 @@ impl CdTunnelRouter {
     async fn flush_tx(&self) {
         let ticket = self.tx_flush_req.fetch_add(1, Ordering::SeqCst) + 1;
         self.tx_pkt.notify();
-        let deadline = Instant::now() + Duration::from_millis(80);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
         while self.tx_flush_ack.load(Ordering::Acquire) < ticket {
-            if self.stop_pump.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if self.stop_pump.load(Ordering::Relaxed) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            let notified = self.tx_flush_notify.notified();
+            if self.tx_flush_ack.load(Ordering::Acquire) >= ticket {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -1297,8 +1337,10 @@ impl CdTunnelRouter {
         let tx_pkt = WakeTx::new(tx_raw, wake_fd);
         let tx_flush_req = Arc::new(AtomicU64::new(0));
         let tx_flush_ack = Arc::new(AtomicU64::new(0));
+        let tx_flush_notify = Arc::new(tokio::sync::Notify::new());
         let tx_flush_req_io = tx_flush_req.clone();
         let tx_flush_ack_io = tx_flush_ack.clone();
+        let tx_flush_notify_io = tx_flush_notify.clone();
         let (udp_tx, udp_rx) = mpsc::channel::<(u16, u16, Vec<u8>)>();
         let tcp_routes: TcpRoutes = Arc::new(Mutex::new(HashMap::new()));
         let routes_rd = tcp_routes.clone();
@@ -1318,7 +1360,10 @@ impl CdTunnelRouter {
                         }
                     }
                 };
-                let waker = noop_waker();
+                let waker = wake_io
+                    .as_ref()
+                    .map(|w| tunnel_wake_waker(Arc::clone(w)))
+                    .unwrap_or_else(noop_waker);
                 let mut cx = Context::from_waker(&waker);
                 let mut rx_acc: Vec<u8> = Vec::with_capacity(131072);
                 let mut rx_acc_pos: usize = 0;
@@ -1401,7 +1446,11 @@ impl CdTunnelRouter {
                     {
                         match Pin::new(&mut *stream).poll_flush(&mut cx) {
                             Poll::Ready(Ok(())) => {
-                                tx_flush_ack_io.fetch_max(flush_req_snap, Ordering::Release);
+                                let prev = tx_flush_ack_io
+                                    .fetch_max(flush_req_snap, Ordering::Release);
+                                if flush_req_snap > prev {
+                                    tx_flush_notify_io.notify_waiters();
+                                }
                             }
                             Poll::Pending => {
                                 flush_pending = true;
@@ -1562,6 +1611,7 @@ impl CdTunnelRouter {
                     }
                 }
                 stop_io.store(true, Ordering::Release);
+                tx_flush_notify_io.notify_waiters();
                 let drained_routes: Vec<TcpRouteEntry> = routes_rd
                     .lock()
                     .map(|mut g| g.drain().map(|(_, v)| v).collect())
@@ -1582,6 +1632,7 @@ impl CdTunnelRouter {
                 tx_pkt,
                 tx_flush_req,
                 tx_flush_ack,
+                tx_flush_notify,
                 tcp_routes,
                 next_ephemeral: AtomicU16::new(49200),
                 stop_pump,
@@ -1693,7 +1744,11 @@ impl CdTunnelRouter {
             zwp_last_at: None,
             zwp_probes: 0,
             tx_pkt: self.tx_pkt.clone(),
-            tx_flush_barrier: Some((self.tx_flush_req.clone(), self.tx_flush_ack.clone())),
+            tx_flush_barrier: Some((
+                self.tx_flush_req.clone(),
+                self.tx_flush_ack.clone(),
+                self.tx_flush_notify.clone(),
+            )),
             seg_rx,
             rx_buf: Vec::new(),
             ooo: BTreeMap::new(),
@@ -1737,7 +1792,7 @@ struct CdTcpConn {
     zwp_last_at: Option<Instant>,
     zwp_probes: u8,
     tx_pkt: WakeTx,
-    tx_flush_barrier: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
+    tx_flush_barrier: Option<(Arc<AtomicU64>, Arc<AtomicU64>, Arc<tokio::sync::Notify>)>,
     seg_rx: mpsc::Receiver<TcpSeg>,
     rx_buf: Vec<u8>,
     ooo: BTreeMap<u32, Vec<u8>>,
@@ -2043,12 +2098,19 @@ impl CdTcpConn {
     }
 
     async fn flush(&mut self) {
-        if let Some((ref req, ref ack)) = self.tx_flush_barrier {
+        if let Some((ref req, ref ack, ref notify)) = self.tx_flush_barrier {
             let ticket = req.fetch_add(1, Ordering::SeqCst) + 1;
             self.tx_pkt.notify();
-            let deadline = Instant::now() + Duration::from_millis(80);
-            while ack.load(Ordering::Acquire) < ticket && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+            while ack.load(Ordering::Acquire) < ticket && !self.router_stopped.load(Ordering::Relaxed)
+            {
+                let notified = notify.notified();
+                if ack.load(Ordering::Acquire) >= ticket {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -3719,9 +3781,9 @@ fn spawn_physical_hid_worker(
                         next_env
                     } else {
                         let idle_poll_ms = if last_real_hid_at.elapsed() >= Duration::from_secs(2) {
-                            150
+                            400
                         } else {
-                            20
+                            80
                         };
                         match rx.recv_timeout(Duration::from_millis(idle_poll_ms)) {
                             Ok(env) => env,

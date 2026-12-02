@@ -152,6 +152,10 @@ pub fn configure_low_latency_std_tcp(stream: &TcpStream) {
 fn apply_linux_tcp_tuning(fd: std::os::fd::RawFd) {
     let buf_sz: libc::c_int = 4 * 1024 * 1024;
     let keepalive: libc::c_int = 1;
+    let keepidle: libc::c_int = 20;
+    let keepintvl: libc::c_int = 5;
+    let keepcnt: libc::c_int = 3;
+    let user_timeout_ms: libc::c_uint = 20_000;
     let quickack: libc::c_int = 1;
     unsafe {
         let _ = libc::setsockopt(
@@ -174,6 +178,34 @@ fn apply_linux_tcp_tuning(fd: std::os::fd::RawFd) {
             libc::SO_KEEPALIVE,
             (&keepalive as *const libc::c_int).cast::<libc::c_void>(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&keepidle as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&keepintvl as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            (&keepcnt as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&user_timeout_ms as *const libc::c_uint).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
         );
         let _ = libc::setsockopt(
             fd,

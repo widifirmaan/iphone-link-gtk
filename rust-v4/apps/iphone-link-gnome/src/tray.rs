@@ -107,7 +107,11 @@ pub struct LinuxTrayHost {
 }
 
 impl LinuxTrayHost {
-    pub fn start(events: Sender<TrayEvent>, initial_state: TrayStateSnapshot) -> Self {
+    pub fn start(
+        events: Sender<TrayEvent>,
+        wake_ui: fn(),
+        initial_state: TrayStateSnapshot,
+    ) -> Self {
         let state = Arc::new(Mutex::new(initial_state));
         let revision = Arc::new(AtomicU32::new(1));
         let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
@@ -131,7 +135,9 @@ impl LinuxTrayHost {
             .register_object("/StatusNotifierItem", &sni_iface)
             .method_call(move |_conn, _sender, _path, _iface, method, _params, invocation| {
                 if matches!(method, "Activate" | "SecondaryActivate" | "ContextMenu") {
-                    let _ = events_sni.send(TrayEvent::ToggleWindow);
+                    if events_sni.send(TrayEvent::ToggleWindow).is_ok() {
+                        wake_ui();
+                    }
                 }
                 invocation.return_value(None);
             })
@@ -170,7 +176,9 @@ impl LinuxTrayHost {
                             let ev_name = params.child_value(1).get::<String>().unwrap_or_default();
                             if ev_name == "clicked" {
                                 if let Some(ev) = map_menu_id_to_event(id_val) {
-                                    let _ = events_menu.send(ev);
+                                    if events_menu.send(ev).is_ok() {
+                                        wake_ui();
+                                    }
                                 }
                             }
                         }
