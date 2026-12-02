@@ -4,7 +4,7 @@ version = "5.0.2"
 edition = "2021"
 
 [dependencies]
-idevice = { version = "=0.1.68", default-features = false, features = [
+idevice = { version = "=0.1.68", path = "../../vendor/idevice", default-features = false, features = [
     "ring",
     "amfi",
     "usbmuxd",
@@ -23,8 +23,23 @@ idevice = { version = "=0.1.68", default-features = false, features = [
 ] }
 iphone-link-audio = { path = "../iphone-link-audio" }
 iphone-link-video = { path = "../iphone-link-video" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
-plist = { version = "1.7" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0" }
-tracing = { version = "0.1" }
+tokio = { workspace = true }
+plist = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[target.'cfg(not(windows))'.dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+cbc = { version = "0.1", features = ["alloc"] }
+cipher = "0.4"
+getrandom = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }

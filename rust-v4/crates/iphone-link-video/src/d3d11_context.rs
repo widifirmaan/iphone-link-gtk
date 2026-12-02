@@ -289,14 +289,14 @@ type FnMFTEnumEx = unsafe extern "system" fn(
     *mut u32,
 ) -> i32;
 
-#[link(name = "kernel32")]
+#[cfg_attr(windows, link(name = "kernel32"))]
 extern "system" {
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
     fn FreeLibrary(hLibModule: *mut c_void) -> i32;
 }
 
-#[link(name = "ole32")]
+#[cfg_attr(windows, link(name = "ole32"))]
 extern "system" {
     fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
     fn CoTaskMemFree(pv: *mut c_void);
@@ -326,6 +326,7 @@ pub struct MfplatProbeStatus {
 
 /// Probes `mfplat.dll` and all core Media Foundation procedures dynamically via `LoadLibraryW`/`GetProcAddress`.
 /// Safely handles Windows 10/11 "N" editions (and simulated missing DLL) without crashing.
+#[cfg(windows)]
 pub fn probe_mfplat_delay_load(simulate_missing: bool) -> MfplatProbeStatus {
     let dll_name = if simulate_missing {
         "mfplat_missing_edition_n_probe.dll"
@@ -387,6 +388,18 @@ pub fn probe_mfplat_delay_load(simulate_missing: bool) -> MfplatProbeStatus {
     }
 }
 
+#[cfg(not(windows))]
+pub fn probe_mfplat_delay_load(_simulate_missing: bool) -> MfplatProbeStatus {
+    MfplatProbeStatus {
+        mfplat_loaded: false,
+        mfstartup_ok: false,
+        symbols_resolved: 0,
+        fallback_webcodecs_ready: false,
+        diagnostic: "Media Foundation is Windows-only; Linux uses the GStreamer video backend"
+            .to_string(),
+    }
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name)
         .ok()
@@ -400,6 +413,7 @@ fn env_flag_enabled(name: &str) -> bool {
 /// Checks via delay-loaded `MFTEnumEx` whether any registered video decoder MFT (HW or SW)
 /// supports the specified Media Foundation subtype (`MFVideoFormat_HEVC`, `MFVideoFormat_H264`, etc.).
 /// Safe on Windows N/KN editions (`mfplat.dll` missing) and COM/MTA-safe.
+#[cfg(windows)]
 fn probe_mfplat_decoder_mft(subtype: Guid) -> bool {
     let wide = to_wide("mfplat.dll");
     let h_mod = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -456,6 +470,7 @@ fn probe_mfplat_decoder_mft(subtype: Guid) -> bool {
 
 /// Single-pass `mfplat.dll` + `MFTEnumEx(HEVC)` + `MFTEnumEx(H264)` probe (loads & starts MF once).
 /// Returns `(mfplat_loaded, hevc_mft_available, h264_mft_available)`.
+#[cfg(windows)]
 pub fn probe_mfplat_all_video_mfts() -> (bool, bool, bool) {
     if env_flag_enabled("IPHONE_LINK_MOCK_H264_MISSING") {
         return (false, false, false);
@@ -520,8 +535,14 @@ pub fn probe_mfplat_all_video_mfts() -> (bool, bool, bool) {
     (true, hevc_found, h264_found)
 }
 
+#[cfg(not(windows))]
+pub fn probe_mfplat_all_video_mfts() -> (bool, bool, bool) {
+    (false, false, false)
+}
+
 /// Probes via `MFTEnumEx` whether an HEVC video decoder MFT (HW or SW) is registered on Windows.
 /// Honors diagnostic test override `IPHONE_LINK_MOCK_HEVC_MISSING=1` or `IPHONE_LINK_MOCK_H264_MISSING=1`.
+#[cfg(windows)]
 pub fn probe_mfplat_hevc_decoder_mft() -> bool {
     if env_flag_enabled("IPHONE_LINK_MOCK_HEVC_MISSING")
         || env_flag_enabled("IPHONE_LINK_MOCK_H264_MISSING")
@@ -531,14 +552,25 @@ pub fn probe_mfplat_hevc_decoder_mft() -> bool {
     probe_mfplat_decoder_mft(MF_VIDEO_FORMAT_HEVC)
 }
 
+#[cfg(not(windows))]
+pub fn probe_mfplat_hevc_decoder_mft() -> bool {
+    false
+}
+
 /// Probes via `MFTEnumEx` whether an H.264/AVC video decoder MFT is registered on Windows
 /// (used to detect Windows 10/11 N/KN editions missing Media Feature Pack).
 /// Honors diagnostic test override `IPHONE_LINK_MOCK_H264_MISSING=1`.
+#[cfg(windows)]
 pub fn probe_mfplat_h264_decoder_mft() -> bool {
     if env_flag_enabled("IPHONE_LINK_MOCK_H264_MISSING") {
         return false;
     }
     probe_mfplat_decoder_mft(MF_VIDEO_FORMAT_H264)
+}
+
+#[cfg(not(windows))]
+pub fn probe_mfplat_h264_decoder_mft() -> bool {
+    false
 }
 
 /// Backwards-compatible alias for `probe_mfplat_hevc_decoder_mft`.
@@ -625,6 +657,7 @@ pub struct D3d11ContextSummary {
 pub struct D3d11Context;
 
 impl D3d11Context {
+    #[cfg(windows)]
     pub fn probe_video_context() -> D3d11ContextSummary {
         let mf_status = probe_mfplat_delay_load(false);
         let dxgi_wide = to_wide("dxgi.dll");
@@ -788,6 +821,24 @@ impl D3d11Context {
             mfplat_loaded: mf_status.mfplat_loaded,
             hardware_hevc_mft_available: mft_hevc,
             fallback_webcodecs_ready: mf_status.fallback_webcodecs_ready,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn probe_video_context() -> D3d11ContextSummary {
+        D3d11ContextSummary {
+            adapter_name: "Not available on Linux".to_string(),
+            vendor_id: 0,
+            device_id: 0,
+            dedicated_vram_mb: 0,
+            feature_level: "Not available".to_string(),
+            feature_level_raw: 0,
+            d3d11_video_support: false,
+            multithread_protected: false,
+            dxgi_device_manager_ready: false,
+            mfplat_loaded: false,
+            hardware_hevc_mft_available: false,
+            fallback_webcodecs_ready: false,
         }
     }
 }

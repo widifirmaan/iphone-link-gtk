@@ -17,19 +17,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use idevice::{
     core_device::{
-        IndigoHidClient, KeyboardUsage, MainKeyboardService, TouchscreenContact,
+        ButtonState, IndigoHidClient, KeyboardUsage, MainKeyboardService, TouchscreenContact,
         UniversalHidServiceClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
-    ReadWrite,
+    ReadWrite, RsdService as _,
 };
 use serde_json::{Map, Number, Value};
 
 pub use crate::physical_stream::{
-    enqueue_physical_hid_command, is_physical_hid_active, physical_hid_telemetry, PhysicalHidCommand,
+    enqueue_physical_hid_command, enqueue_physical_hid_command_nonblocking, is_physical_hid_active,
+    physical_hid_telemetry, PhysicalHidCommand,
 };
 
 pub const HID_USAGE_PAGE_CONSUMER: u16 = 12; // 0x000C
@@ -934,17 +936,17 @@ impl StealthDimResult {
         obj.insert("stealthDimActive".into(), Value::Bool(self.stealth));
         obj.insert("level".into(), Value::String(self.level.clone()));
         obj.insert("skipped".into(), Value::Bool(self.skipped));
-        obj.insert("steps".into(), Value::Number(Number::PosInt(self.steps as u64)));
+        obj.insert("steps".into(), Value::Number(Number::from(self.steps as u64)));
         obj.insert(
             "usagePage".into(),
-            Value::Number(Number::PosInt(u64::from(HID_USAGE_PAGE_CONSUMER))),
+            Value::Number(Number::from(u64::from(HID_USAGE_PAGE_CONSUMER))),
         );
         let usage = if self.level == "min" {
             HID_USAGE_BRIGHTNESS_DOWN
         } else {
             HID_USAGE_BRIGHTNESS_UP
         };
-        obj.insert("usage".into(), Value::Number(Number::PosInt(u64::from(usage))));
+        obj.insert("usage".into(), Value::Number(Number::from(u64::from(usage))));
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
 }
@@ -968,6 +970,7 @@ pub fn set_iphone_physical_brightness(
             button_events: Vec::new(),
         };
     };
+    let was_dimmed = g.stealth_dim_active;
 
     if level == "min" {
         if g.stealth_dim_active && !force {
@@ -998,12 +1001,28 @@ pub fn set_iphone_physical_brightness(
         g.stealth_dim_active = true;
         g.recent_button_events.extend(events.iter().copied());
         drop(g);
-        if is_physical_hid_active() {
+        let hid_active = is_physical_hid_active();
+        let queued = if hid_active {
             let seq: Vec<(u16, u16, bool, u64)> = events
                 .iter()
                 .map(|ev| (ev.page, ev.usage, ev.is_down, 25))
                 .collect();
-            let _ = enqueue_physical_hid_command(PhysicalHidCommand::ButtonSequence { events: seq });
+            enqueue_physical_hid_command(PhysicalHidCommand::ButtonSequence { events: seq })
+        } else {
+            true
+        };
+        if !queued {
+            if let Ok(mut g) = runtime_state().lock() {
+                g.stealth_dim_active = was_dimmed;
+            }
+            return StealthDimResult {
+                ok: false,
+                stealth: was_dimmed,
+                level: "min".to_string(),
+                skipped: true,
+                steps: 0,
+                button_events: events,
+            };
         }
         StealthDimResult {
             ok: true,
@@ -1046,12 +1065,28 @@ pub fn set_iphone_physical_brightness(
         }
         g.recent_button_events.extend(events.iter().copied());
         drop(g);
-        if is_physical_hid_active() {
+        let hid_active = is_physical_hid_active();
+        let queued = if hid_active {
             let seq: Vec<(u16, u16, bool, u64)> = events
                 .iter()
                 .map(|ev| (ev.page, ev.usage, ev.is_down, 25))
                 .collect();
-            let _ = enqueue_physical_hid_command(PhysicalHidCommand::ButtonSequence { events: seq });
+            enqueue_physical_hid_command(PhysicalHidCommand::ButtonSequence { events: seq })
+        } else {
+            true
+        };
+        if !queued {
+            if let Ok(mut g) = runtime_state().lock() {
+                g.stealth_dim_active = was_dimmed;
+            }
+            return StealthDimResult {
+                ok: false,
+                stealth: was_dimmed,
+                level: "restore".to_string(),
+                skipped: true,
+                steps: 0,
+                button_events: events,
+            };
         }
         StealthDimResult {
             ok: true,
@@ -1084,12 +1119,12 @@ impl LockScreenResult {
         obj.insert("stealthRestored".into(), Value::Bool(self.stealth_restored));
         obj.insert(
             "restoreSteps".into(),
-            Value::Number(Number::PosInt(self.restore_steps as u64)),
+            Value::Number(Number::from(self.restore_steps as u64)),
         );
-        obj.insert("holdMs".into(), Value::Number(Number::PosInt(self.duration_ms)));
+        obj.insert("holdMs".into(), Value::Number(Number::from(self.duration_ms)));
         obj.insert(
             "eventsCount".into(),
-            Value::Number(Number::PosInt(self.button_events.len() as u64)),
+            Value::Number(Number::from(self.button_events.len() as u64)),
         );
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1194,17 +1229,17 @@ pub fn lock_trace_json() -> String {
         .unwrap_or_default();
     let entry_to_val = |e: &LockTraceEntry| -> Value {
         let mut o = Map::new();
-        o.insert("seq".into(), Value::Number(Number::PosInt(e.seq)));
-        o.insert("tsMs".into(), Value::Number(Number::PosInt(e.ts_ms)));
+        o.insert("seq".into(), Value::Number(Number::from(e.seq)));
+        o.insert("tsMs".into(), Value::Number(Number::from(e.ts_ms)));
         o.insert("channel".into(), Value::String(e.channel.clone()));
-        o.insert("holdMs".into(), Value::Number(Number::PosInt(e.hold_ms)));
+        o.insert("holdMs".into(), Value::Number(Number::from(e.hold_ms)));
         o.insert(
             "usagePage".into(),
-            Value::Number(Number::PosInt(u64::from(e.usage_page))),
+            Value::Number(Number::from(u64::from(e.usage_page))),
         );
         o.insert(
             "usageCode".into(),
-            Value::Number(Number::PosInt(u64::from(e.usage_code))),
+            Value::Number(Number::from(u64::from(e.usage_code))),
         );
         o.insert(
             "stealthWasActive".into(),
@@ -1213,7 +1248,7 @@ pub fn lock_trace_json() -> String {
         o.insert("stealthRestored".into(), Value::Bool(e.stealth_restored));
         o.insert("dispatched".into(), Value::Bool(e.dispatched));
         o.insert("ok".into(), Value::Bool(e.ok));
-        o.insert("elapsedMs".into(), Value::Number(Number::PosInt(e.elapsed_ms)));
+        o.insert("elapsedMs".into(), Value::Number(Number::from(e.elapsed_ms)));
         o.insert(
             "protocolSteps".into(),
             Value::Array(
@@ -1231,19 +1266,19 @@ pub fn lock_trace_json() -> String {
     root.insert("ok".into(), Value::Bool(true));
     root.insert(
         "lockHoldDurationMs".into(),
-        Value::Number(Number::PosInt(LOCK_HOLD_DURATION_MS)),
+        Value::Number(Number::from(LOCK_HOLD_DURATION_MS)),
     );
     root.insert(
         "lockClampMinMs".into(),
-        Value::Number(Number::PosInt(480)),
+        Value::Number(Number::from(480)),
     );
     root.insert(
         "lockClampMaxMs".into(),
-        Value::Number(Number::PosInt(520)),
+        Value::Number(Number::from(520)),
     );
     root.insert(
         "count".into(),
-        Value::Number(Number::PosInt(entries.len() as u64)),
+        Value::Number(Number::from(entries.len() as u64)),
     );
     root.insert(
         "latest".into(),
@@ -1423,11 +1458,11 @@ impl WakeUnlockResult {
         obj.insert("dispatched".into(), Value::Bool(self.dispatched));
         obj.insert(
             "swipeSteps".into(),
-            Value::Number(Number::PosInt(self.swipe_steps.len() as u64)),
+            Value::Number(Number::from(self.swipe_steps.len() as u64)),
         );
         obj.insert(
             "pinSteps".into(),
-            Value::Number(Number::PosInt(self.pin_steps.len() as u64)),
+            Value::Number(Number::from(self.pin_steps.len() as u64)),
         );
         serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1621,7 +1656,91 @@ extern "system" {
     fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
-/// Encrypt sensitive bytes (such as device Auto-Unlock PIN) with Windows DPAPI bound to current user.
+#[cfg(target_os = "linux")]
+const LINUX_PIN_SECRET_REFERENCE: &[u8] = b"iphone-link-secret-service-v1";
+#[cfg(target_os = "linux")]
+const LINUX_PIN_SECRET_SERVICE: &str = "iphone-link";
+#[cfg(target_os = "linux")]
+const LINUX_PIN_SECRET_USER: &str = "auto-unlock-pin";
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn linux_pin_secret_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(LINUX_PIN_SECRET_SERVICE, LINUX_PIN_SECRET_USER)
+        .map_err(|error| format!("Failed to access the GNOME Secret Service: {error}"))
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn store_linux_pin_secret(secret: &[u8]) -> Result<(), String> {
+    linux_pin_secret_entry()?
+        .set_secret(secret)
+        .map_err(|error| format!("Failed to protect the iPhone PIN in Secret Service: {error}"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_LINUX_PIN_SECRET: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn store_linux_pin_secret(secret: &[u8]) -> Result<(), String> {
+    TEST_LINUX_PIN_SECRET
+        .try_with(|stored| {
+            *stored
+                .try_borrow_mut()
+                .map_err(|_| "Test PIN secret state is already borrowed".to_string())? =
+                Some(secret.to_vec());
+            Ok(())
+        })
+        .map_err(|_| "Test PIN secret state is unavailable".to_string())?
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn load_linux_pin_secret() -> Result<Option<Vec<u8>>, String> {
+    match linux_pin_secret_entry()?.get_secret() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!(
+            "Failed to retrieve the iPhone PIN from Secret Service: {error}"
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn load_linux_pin_secret() -> Result<Option<Vec<u8>>, String> {
+    TEST_LINUX_PIN_SECRET
+        .try_with(|stored| {
+            Ok(stored
+                .try_borrow()
+                .map_err(|_| "Test PIN secret state is already borrowed".to_string())?
+                .clone())
+        })
+        .map_err(|_| "Test PIN secret state is unavailable".to_string())?
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn clear_linux_pin_secret() -> Result<(), String> {
+    match linux_pin_secret_entry()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(format!(
+            "Failed to remove the iPhone PIN from Secret Service: {error}"
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn clear_linux_pin_secret() -> Result<(), String> {
+    TEST_LINUX_PIN_SECRET
+        .try_with(|stored| {
+            *stored
+                .try_borrow_mut()
+                .map_err(|_| "Test PIN secret state is already borrowed".to_string())? = None;
+            Ok(())
+        })
+        .map_err(|_| "Test PIN secret state is unavailable".to_string())?
+}
+
+/// Protect sensitive bytes with the current user's platform credential store.
 pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     if plaintext.is_empty() {
         return Ok(Vec::new());
@@ -1654,13 +1773,19 @@ pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         LocalFree(data_out.pb_data.cast());
         Ok(out)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        Ok(plaintext.to_vec())
+        store_linux_pin_secret(plaintext)?;
+        Ok(LINUX_PIN_SECRET_REFERENCE.to_vec())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = plaintext;
+        Err("No secure PIN store is configured for this platform".to_string())
     }
 }
 
-/// Decrypt Windows DPAPI-protected bytes back into plaintext.
+/// Decrypt a user-bound DPAPI blob or resolve the Linux Secret Service reference.
 pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     if ciphertext.is_empty() {
         return Ok(Vec::new());
@@ -1693,9 +1818,18 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         LocalFree(data_out.pb_data.cast());
         Ok(out)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        Ok(ciphertext.to_vec())
+        if ciphertext != LINUX_PIN_SECRET_REFERENCE {
+            return Err("Invalid Linux Secret Service PIN reference".to_string());
+        }
+        load_linux_pin_secret()?
+            .ok_or_else(|| "No iPhone PIN is saved in GNOME Secret Service.".to_string())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = ciphertext;
+        Err("No secure PIN store is configured for this platform".to_string())
     }
 }
 
@@ -1705,7 +1839,7 @@ pub fn dpapi_encrypt_pin_b64(pin: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let encrypted = dpapi_encrypt(trimmed.as_bytes())?;
-    Ok(plist::base64_encode(&encrypted))
+    Ok(STANDARD.encode(encrypted))
 }
 
 pub fn dpapi_decrypt_pin_b64(b64: &str) -> Result<String, String> {
@@ -1713,13 +1847,14 @@ pub fn dpapi_decrypt_pin_b64(b64: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    let raw = plist::base64_decode(trimmed)
+    let raw = STANDARD
+        .decode(trimmed)
         .map_err(|e| format!("invalid base64 DPAPI payload: {e}"))?;
     let decrypted = dpapi_decrypt(&raw)?;
     String::from_utf8(decrypted).map_err(|e| format!("decrypted PIN is not valid UTF-8: {e}"))
 }
 
-/// Encrypt and store Auto-Unlock PIN in process memory using Windows DPAPI. Never stores plaintext!
+/// Securely store the Auto-Unlock PIN and retain only its opaque reference in process state.
 pub fn store_encrypted_pin(pin: &str) -> Result<String, String> {
     let cleaned: String = pin
         .trim()
@@ -1728,38 +1863,73 @@ pub fn store_encrypted_pin(pin: &str) -> Result<String, String> {
         .take(MAX_PASSCODE_LEN)
         .collect();
     if cleaned.is_empty() {
-        clear_stored_pin();
+        clear_stored_pin_checked()?;
         return Ok(String::new());
     }
     let b64 = dpapi_encrypt_pin_b64(&cleaned)?;
-    if let Ok(mut g) = runtime_state().lock() {
-        g.encrypted_pin_b64 = Some(b64.clone());
-    }
+    runtime_state()
+        .lock()
+        .map_err(|_| "HID runtime state is poisoned".to_string())?
+        .encrypted_pin_b64 = Some(b64.clone());
     Ok(b64)
 }
 
 pub fn load_decrypted_pin() -> Result<Option<String>, String> {
     let blob = runtime_state()
         .lock()
-        .ok()
-        .and_then(|g| g.encrypted_pin_b64.clone());
-    match blob {
-        Some(b64) if !b64.is_empty() => Ok(Some(dpapi_decrypt_pin_b64(&b64)?)),
-        _ => Ok(None),
+        .map_err(|_| "HID runtime state is poisoned".to_string())?
+        .encrypted_pin_b64
+        .clone();
+    if let Some(b64) = blob.filter(|b64| !b64.is_empty()) {
+        return Ok(Some(dpapi_decrypt_pin_b64(&b64)?));
     }
+    #[cfg(target_os = "linux")]
+    {
+        return load_linux_pin_secret()?
+            .map(|secret| {
+                String::from_utf8(secret)
+                    .map_err(|error| format!("Stored iPhone PIN is not valid UTF-8: {error}"))
+            })
+            .transpose();
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
 }
 
 pub fn has_stored_pin() -> bool {
-    runtime_state()
+    if runtime_state()
         .lock()
         .map(|g| g.encrypted_pin_b64.as_ref().is_some_and(|s| !s.is_empty()))
         .unwrap_or(false)
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if load_linux_pin_secret().is_ok_and(|secret| secret.is_some_and(|s| !s.is_empty())) {
+            if let Ok(mut g) = runtime_state().lock() {
+                g.encrypted_pin_b64 = Some(STANDARD.encode(LINUX_PIN_SECRET_REFERENCE));
+            }
+            return true;
+        }
+    }
+    false
 }
 
 pub fn clear_stored_pin() {
-    if let Ok(mut g) = runtime_state().lock() {
-        g.encrypted_pin_b64 = None;
+    if let Err(error) = clear_stored_pin_checked() {
+        tracing::warn!("{error}");
     }
+}
+
+pub fn clear_stored_pin_checked() -> Result<(), String> {
+    runtime_state()
+        .lock()
+        .map_err(|_| "HID runtime state is poisoned".to_string())?
+        .encrypted_pin_b64 = None;
+    #[cfg(target_os = "linux")]
+    clear_linux_pin_secret()?;
+    Ok(())
 }
 
 // ============================================================================
@@ -1800,7 +1970,7 @@ fn persist_typed_buffer_if_configured(state: &TypedBufferState) {
         "last_active".into(),
         Value::String(state.last_active_line.clone()),
     );
-    obj.insert("timestamp".into(), Value::Number(Number::Float(state.last_timestamp)));
+    obj.insert("timestamp".into(), Value::from(state.last_timestamp));
     let arr = state
         .lines
         .iter()
@@ -2133,9 +2303,14 @@ impl HidSession {
         let (page, code) = btn.usage();
         let indigo = self.ensure_indigo().await?;
         indigo
-            .press_button(u64::from(page), u64::from(code), Duration::from_millis(hold))
+            .send_button(u64::from(page), u64::from(code), ButtonState::Down)
             .await
-            .map_err(|e| format!("button: {e}"))
+            .map_err(|e| format!("button down: {e}"))?;
+        async_sleep_ms(hold).await;
+        indigo
+            .send_button(u64::from(page), u64::from(code), ButtonState::Up)
+            .await
+            .map_err(|e| format!("button up: {e}"))
     }
 
     async fn tap_steps(&mut self, steps: &[KeyStep]) -> Result<(), String> {
@@ -2228,6 +2403,15 @@ pub fn dispatch_physical_touch(contact: bool, x: u16, y: u16) -> bool {
     enqueue_physical_hid_command(PhysicalHidCommand::Touch { contact, x, y })
 }
 
+/// Non-blocking touch enqueue for interactive UI drag/pointer/scroll events.
+pub fn dispatch_physical_touch_nonblocking(contact: bool, x: u16, y: u16) -> bool {
+    record_user_input_activity(contact);
+    if !is_physical_hid_active() {
+        return false;
+    }
+    enqueue_physical_hid_command_nonblocking(PhysicalHidCommand::Touch { contact, x, y })
+}
+
 pub fn dispatch_physical_tap(x: u16, y: u16) -> bool {
     record_user_input_activity(false);
     if !is_physical_hid_active() {
@@ -2248,6 +2432,19 @@ pub fn dispatch_physical_touch_steps(steps: &[TouchStep]) -> bool {
         .map(|s| (s.contact, s.x, s.y, s.sleep_ms))
         .collect();
     enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps: raw })
+}
+
+/// Non-blocking multi-step touch enqueue for wheel/scroll gestures from the UI thread.
+pub fn dispatch_physical_touch_steps_nonblocking(steps: &[TouchStep]) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() || steps.is_empty() {
+        return false;
+    }
+    let raw: Vec<(bool, u16, u16, u64)> = steps
+        .iter()
+        .map(|s| (s.contact, s.x, s.y, s.sleep_ms))
+        .collect();
+    enqueue_physical_hid_command_nonblocking(PhysicalHidCommand::TouchSequence { steps: raw })
 }
 
 /// Resolves iOS Consumer Page (0x0C) button name -> `(usage_page, usage_code, hold_ms)`.
@@ -2286,20 +2483,28 @@ pub fn dispatch_physical_button_name(name: &str, state: &str) -> Result<bool, St
     let st = state.trim().to_ascii_lowercase();
 
     if matches!(n.as_str(), "recent" | "app-switcher" | "switcher") {
+        let rot = get_active_rotation_deg();
+        let (cx, cy) = inverse_touch_coords(32768, 32768, rot);
+        let (sx, sy) = inverse_touch_coords(32768, 65535, rot);
+        let (ex, ey) = inverse_touch_coords(32768, 38000, rot);
         let mut steps: Vec<(bool, u16, u16, u64)> = Vec::with_capacity(26);
-        // Pre-gesture force touch release clears any stale contact on iOS dtuhidd
-        steps.push((false, 32768, 32768, 8));
-        steps.push((true, 32768, 65500, 12));
-        for i in 1..=12u32 {
-            let y = (65500u32 - ((65500u32 - 45000u32) * i / 12u32)) as u16;
-            steps.push((true, 32768, y, 12));
+        // Pre-gesture force touch release clears any stale contact on iOS dtuhidd.
+        steps.push((false, cx, cy, 8));
+        steps.push((true, sx, sy, 16));
+        for i in 1..=14u32 {
+            let t = (i as f64) / 14.0;
+            let ease = 1.0 - (1.0 - t).powi(2);
+            let py = (65535.0 - ((65535.0 - 38000.0) * ease))
+                .round()
+                .clamp(38000.0, 65535.0) as u16;
+            let (rx, ry) = inverse_touch_coords(32768, py, rot);
+            steps.push((true, rx, ry, 14));
         }
-        // Hold pause 270 ms (9 reports @ 30 ms) with 1px micro-drift so iOS 27.2 always opens App Switcher
-        for idx in 0..9u32 {
-            let hold_y = if idx % 2 == 0 { 45000u16 } else { 44950u16 };
-            steps.push((true, 32768, hold_y, 30));
+        // Pure stationary hold (8 * 55 ms = 440 ms) without downward jitter so iOS enters App Switcher cleanly.
+        for _ in 0..8u32 {
+            steps.push((true, ex, ey, 55));
         }
-        steps.push((false, 32768, 44950, 0));
+        steps.push((false, ex, ey, 0));
 
         if let Ok(mut g) = runtime_state().lock() {
             g.recent_button_events.push(ButtonEvent {
@@ -2316,9 +2521,9 @@ pub fn dispatch_physical_button_name(name: &str, state: &str) -> Result<bool, St
         if !is_physical_hid_active() {
             return Ok(false);
         }
-        return Ok(enqueue_physical_hid_command(
-            PhysicalHidCommand::TouchSequence { steps },
-        ));
+        let sent = enqueue_physical_hid_command(PhysicalHidCommand::TouchSequence { steps });
+        crate::mirror::request_live_pli();
+        return Ok(sent);
     }
 
     if matches!(
@@ -2384,6 +2589,17 @@ pub fn dispatch_physical_key_usages(usages: &[u8]) -> bool {
     })
 }
 
+/// Non-blocking key usages enqueue for responsive UI typing under CPU throttling.
+pub fn dispatch_physical_key_usages_nonblocking(usages: &[u8]) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() {
+        return false;
+    }
+    enqueue_physical_hid_command_nonblocking(PhysicalHidCommand::KeyboardUsages {
+        usages: usages.to_vec(),
+    })
+}
+
 pub fn dispatch_physical_key_steps(steps: &[KeyStep]) -> bool {
     record_user_input_activity(false);
     if !is_physical_hid_active() || steps.is_empty() {
@@ -2394,6 +2610,19 @@ pub fn dispatch_physical_key_steps(steps: &[KeyStep]) -> bool {
         .map(|s| (s.keys.clone(), s.duration_ms))
         .collect();
     enqueue_physical_hid_command(PhysicalHidCommand::KeyboardSequence { steps: raw })
+}
+
+/// Non-blocking multi-step key sequence enqueue for responsive UI typing/shortcuts.
+pub fn dispatch_physical_key_steps_nonblocking(steps: &[KeyStep]) -> bool {
+    record_user_input_activity(false);
+    if !is_physical_hid_active() || steps.is_empty() {
+        return false;
+    }
+    let raw: Vec<(Vec<u8>, u64)> = steps
+        .iter()
+        .map(|s| (s.keys.clone(), s.duration_ms))
+        .collect();
+    enqueue_physical_hid_command_nonblocking(PhysicalHidCommand::KeyboardSequence { steps: raw })
 }
 
 /// Golden `v4.0.0` parity (`handset/screen.py::spotlight_paste_clipboard_on_iphone`):
@@ -2562,7 +2791,7 @@ pub fn dispatch_airplay_touch_payload_json(
         (contact, dx as u16, dy as u16, is_tap)
     };
 
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
         return (false, 32768, 32768, false, 0);
     };
     if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
@@ -2608,7 +2837,7 @@ pub fn dispatch_airplay_touch_payload_json(
 /// Parses `/mirror/touch` (`/touch`) JSON body (`{events:[...]}` or single `{type,x,y}` / `{nx,ny}`),
 /// dispatches to live physical HID if active, and returns `(ok, last_x, last_y, was_sent, events_count)`.
 pub fn dispatch_touch_payload_json(body: &str, rotation_deg: u32) -> (bool, u16, u16, bool, usize) {
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
         return (false, 32768, 32768, false, 0);
     };
     if let Some(arr) = val.get("events").and_then(|v| v.as_array()) {
@@ -2653,7 +2882,7 @@ pub fn dispatch_touch_payload_json(body: &str, rotation_deg: u32) -> (bool, u16,
 
 /// Converts a wheel/scroll JSON payload (`{dy, dx, x, y}`) into a smooth multi-step swipe on physical HID.
 pub fn dispatch_scroll_payload_json(body: &str) -> (bool, bool, usize) {
-    let Ok(val) = serde_json::from_str(body) else {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
         return (false, false, 0);
     };
     let dy = val
@@ -2688,7 +2917,7 @@ pub fn dispatch_scroll_payload_json(body: &str) -> (bool, bool, usize) {
 
 /// Parses `{"usages": [4, ...]}` integer HID usage array cleanly.
 pub fn parse_u8_usages_from_json(body: &str) -> Option<Vec<u8>> {
-    let val = serde_json::from_str(body).ok()?;
+    let val = serde_json::from_str::<Value>(body).ok()?;
     let arr = val.get("usages")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -2936,6 +3165,11 @@ mod tests {
         assert!(!b64.contains("123456"));
         let pin = load_decrypted_pin().unwrap().unwrap();
         assert_eq!(pin, "123456");
+        #[cfg(target_os = "linux")]
+        {
+            runtime_state().lock().unwrap().encrypted_pin_b64 = None;
+            assert_eq!(load_decrypted_pin().unwrap().as_deref(), Some("123456"));
+        }
 
         let wake = wake_and_unlock_iphone(&pin);
         assert!(wake.unlocked && wake.pin_steps.len() == 12);
@@ -2953,6 +3187,7 @@ mod tests {
         assert_eq!(pulse[0].keys, vec![0xE0]);
         assert!(pulse[1].keys.is_empty());
 
+        clear_stored_pin();
         reset_hid_runtime_state();
     }
 
@@ -3049,17 +3284,27 @@ mod tests {
         assert_eq!(indigo_task.join().unwrap(), 2); // Down + Up
     }
 
+    #[cfg(windows)]
     #[test]
-    fn test_dpapi_roundtrip_and_auto_restore_controller() {
+    fn test_dpapi_roundtrip() {
         let encrypted = dpapi_encrypt_pin_b64("045199").unwrap();
         assert!(!encrypted.is_empty() && !encrypted.contains("045199"));
         assert_eq!(dpapi_decrypt_pin_b64(&encrypted).unwrap(), "045199");
+    }
 
+    #[test]
+    fn test_auto_restore_controller() {
         let mut ctrl = IndigoHidController::new();
         assert!(!ctrl.auto_restore_on_exit());
         let _ = ctrl.execute_stealth_dim_toggle().unwrap();
         assert!(ctrl.auto_restore_on_exit());
         assert!(!ctrl.is_dimmed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pin_storage_rejects_plaintext_fallback() {
+        assert!(dpapi_decrypt_pin_b64("MDQ1MTk5").is_err());
     }
 
     #[test]

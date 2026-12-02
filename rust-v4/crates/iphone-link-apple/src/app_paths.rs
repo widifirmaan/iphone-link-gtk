@@ -65,16 +65,34 @@ pub fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Canonical unified `%LOCALAPPDATA%\iPhoneLink` directory.
+/// Canonical unified `%LOCALAPPDATA%\iPhoneLink` (Windows) or `$XDG_DATA_HOME/iphone-link` (Unix) directory.
 pub fn unified_localappdata_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(v).join("iPhoneLink"))
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join("AppData").join("Local").join("iPhoneLink"))
-        })
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("iPhoneLink"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join("AppData").join("Local").join("iPhoneLink"))
+            });
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("iphone-link"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".local").join("share").join("iphone-link"))
+            })
+    }
 }
 
 /// Legacy v4/v5 settings folder `%LOCALAPPDATA%\iPhoneLink_NativeRust_v4` for backward migration.
@@ -95,18 +113,31 @@ pub fn legacy_localappdata_v4_dir() -> Option<PathBuf> {
 }
 
 /// Resolves the active writable data directory for a given executable directory:
-/// - If `exe_dir` is writable and NOT under `Program Files` -> returns `exe_dir` (Portable mode).
-/// - Otherwise returns `%LOCALAPPDATA%\iPhoneLink\` (Installed / read-only mode).
+/// - On non-Windows (AppImage/Linux), prefers `$XDG_DATA_HOME/iphone-link` (`~/.local/share/iphone-link`)
+///   so AppImage temp mounts or extracted paths never receive mutable state.
+/// - On Windows: if `exe_dir` is writable and NOT under `Program Files` -> returns `exe_dir` (Portable mode),
+///   otherwise returns `%LOCALAPPDATA%\iPhoneLink\`.
 pub fn resolve_app_data_dir_for_exe_dir(exe_dir: &Path) -> PathBuf {
     let clean_exe = normalize_dir_path(exe_dir);
-    if !is_path_under_program_files(&clean_exe) && is_dir_writable(&clean_exe) {
+    #[cfg(not(windows))]
+    {
+        if let Some(unified) = unified_localappdata_dir() {
+            let _ = fs::create_dir_all(&unified);
+            return unified;
+        }
         return clean_exe;
     }
-    if let Some(unified) = unified_localappdata_dir() {
-        let _ = fs::create_dir_all(&unified);
-        return unified;
+    #[cfg(windows)]
+    {
+        if !is_path_under_program_files(&clean_exe) && is_dir_writable(&clean_exe) {
+            return clean_exe;
+        }
+        if let Some(unified) = unified_localappdata_dir() {
+            let _ = fs::create_dir_all(&unified);
+            return unified;
+        }
+        clean_exe
     }
-    clean_exe
 }
 
 /// Returns the current executable parent directory (normalized without `\\?\`).

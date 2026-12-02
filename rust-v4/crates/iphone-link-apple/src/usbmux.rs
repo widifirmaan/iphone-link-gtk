@@ -3,6 +3,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
+#[cfg(unix)]
+use std::{io, os::unix::net::UnixStream};
 
 use crate::models::{resolve_apple_model, series_name_from_udid};
 
@@ -10,6 +12,39 @@ pub const USBMUX_DEFAULT_PORT: u16 = 27015;
 pub const USBMUX_HEADER_SIZE: usize = 16;
 pub const USBMUX_PROTO_PLIST: u32 = 8;
 pub const USBMUX_VERSION_1: u32 = 1;
+
+#[cfg(unix)]
+enum UsbMuxStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+#[cfg(unix)]
+impl Read for UsbMuxStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf),
+            Self::Unix(stream) => stream.read(buf),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for UsbMuxStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf),
+            Self::Unix(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedAppleDevice {
@@ -88,10 +123,50 @@ pub fn extract_xml_integer(xml: &str, key: &str) -> Option<u32> {
 /// Query usbmuxd on `USBMUXD_SOCKET_ADDRESS` (default 127.0.0.1:27015) for connected USB devices.
 /// If usbmuxd is not running or no devices attached, gracefully returns Ok(vec![]) within timeout.
 pub fn list_connected_usb_devices(timeout: Duration) -> Result<Vec<ConnectedAppleDevice>, AppleError> {
+    #[cfg(unix)]
+    let mut stream = {
+        let endpoint = std::env::var("USBMUXD_SOCKET_ADDRESS").ok();
+        let connected = match endpoint {
+            Some(endpoint) if endpoint.contains(':') => endpoint
+                .parse::<SocketAddr>()
+                .map_err(|error| AppleError::ServiceUnavailable(error.to_string()))
+                .and_then(|addr| {
+                    TcpStream::connect_timeout(&addr, timeout)
+                        .map(UsbMuxStream::Tcp)
+                        .map_err(|error| AppleError::ServiceUnavailable(error.to_string()))
+                }),
+            Some(path) => UnixStream::connect(path)
+                .map(UsbMuxStream::Unix)
+                .map_err(|error| AppleError::ServiceUnavailable(error.to_string())),
+            None => UnixStream::connect("/var/run/usbmuxd")
+                .map(UsbMuxStream::Unix)
+                .map_err(|error| AppleError::ServiceUnavailable(error.to_string())),
+        };
+        match connected {
+            Ok(stream) => {
+                match &stream {
+                    UsbMuxStream::Tcp(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        let _ = stream.set_write_timeout(Some(timeout));
+                    }
+                    UsbMuxStream::Unix(stream) => {
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        let _ = stream.set_write_timeout(Some(timeout));
+                    }
+                }
+                stream
+            }
+            Err(_) => return Ok(Vec::new()),
+        }
+    };
+
+    #[cfg(not(unix))]
     let addr: SocketAddr = std::env::var("USBMUXD_SOCKET_ADDRESS")
         .ok()
         .and_then(|s| s.trim().parse::<SocketAddr>().ok())
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], USBMUX_DEFAULT_PORT)));
+    #[cfg(not(unix))]
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(_) => {
@@ -100,8 +175,11 @@ pub fn list_connected_usb_devices(timeout: Duration) -> Result<Vec<ConnectedAppl
         }
     };
 
+    #[cfg(not(unix))]
     let _ = stream.set_nodelay(true);
+    #[cfg(not(unix))]
     let _ = stream.set_read_timeout(Some(timeout));
+    #[cfg(not(unix))]
     let _ = stream.set_write_timeout(Some(timeout));
 
     let xml_req = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

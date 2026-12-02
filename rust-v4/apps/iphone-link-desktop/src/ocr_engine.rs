@@ -4683,100 +4683,136 @@ pub fn process_ocr_batch_results(batch_texts: &[String]) -> (Option<String>, boo
 // WIN32 CLIPBOARD FFI
 // ============================================================================
 
-const CF_UNICODETEXT: u32 = 13;
-const GMEM_MOVEABLE: u32 = 0x0002;
+#[cfg(windows)]
+mod win32_clipboard_ffi {
+    use std::ffi::c_void;
+    use std::ptr;
 
-#[link(name = "user32")]
-extern "system" {
-    fn GetClipboardSequenceNumber() -> u32;
-    fn OpenClipboard(hwnd: *mut c_void) -> i32;
-    fn CloseClipboard() -> i32;
-    fn EmptyClipboard() -> i32;
-    fn GetClipboardData(format: u32) -> *mut c_void;
-    fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
-}
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
-    fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
-    fn GlobalUnlock(hmem: *mut c_void) -> i32;
-}
-
-unsafe fn open_clipboard_with_retry() -> bool {
-    for attempt in 0..10u64 {
-        if OpenClipboard(ptr::null_mut()) != 0 {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2 + attempt));
+    #[link(name = "user32")]
+    extern "system" {
+        pub(super) fn GetClipboardSequenceNumber() -> u32;
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
     }
-    false
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+
+    unsafe fn open_clipboard_with_retry() -> bool {
+        for attempt in 0..10u64 {
+            if OpenClipboard(ptr::null_mut()) != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2 + attempt));
+        }
+        false
+    }
+
+    pub fn read() -> Option<String> {
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                CloseClipboard();
+                return None;
+            }
+
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let result = String::from_utf16_lossy(slice);
+
+            GlobalUnlock(handle);
+            CloseClipboard();
+            Some(result)
+        }
+    }
+
+    pub fn write(text: &str) -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return false;
+            }
+            EmptyClipboard();
+
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                CloseClipboard();
+                return false;
+            }
+
+            ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+
+            let res = SetClipboardData(CF_UNICODETEXT, hmem);
+            CloseClipboard();
+
+            !res.is_null()
+        }
+    }
 }
 
 pub fn read_win32_clipboard() -> Option<String> {
-    unsafe {
-        if !open_clipboard_with_retry() {
-            return None;
-        }
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        if handle.is_null() {
-            CloseClipboard();
-            return None;
-        }
-        let ptr = GlobalLock(handle) as *const u16;
-        if ptr.is_null() {
-            CloseClipboard();
-            return None;
-        }
-
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let result = String::from_utf16_lossy(slice);
-
-        GlobalUnlock(handle);
-        CloseClipboard();
-        Some(result)
+    #[cfg(windows)]
+    {
+        return win32_clipboard_ffi::read();
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
 pub fn write_win32_clipboard(text: &str) -> bool {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes_len = wide.len() * std::mem::size_of::<u16>();
-
-    unsafe {
-        if !open_clipboard_with_retry() {
-            return false;
-        }
-        EmptyClipboard();
-
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
-        if hmem.is_null() {
-            CloseClipboard();
-            return false;
-        }
-
-        let ptr = GlobalLock(hmem) as *mut u16;
-        if ptr.is_null() {
-            CloseClipboard();
-            return false;
-        }
-
-        ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-        GlobalUnlock(hmem);
-
-        let res = SetClipboardData(CF_UNICODETEXT, hmem);
-        CloseClipboard();
-
-        !res.is_null()
+    #[cfg(windows)]
+    {
+        return win32_clipboard_ffi::write(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
     }
 }
 
 pub fn get_clipboard_sequence_number() -> u32 {
-    unsafe { GetClipboardSequenceNumber() }
+    #[cfg(windows)]
+    {
+        return unsafe { win32_clipboard_ffi::GetClipboardSequenceNumber() };
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 // ============================================================================
@@ -6329,7 +6365,10 @@ mod tests {
     fn test_tahap229_inprocess_winrt_com_probe_and_json_batch() {
         let _g = OCR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_copy_cache();
+        #[cfg(windows)]
         assert!(probe_inprocess_winrt_ocr_com());
+        #[cfg(not(windows))]
+        assert!(!probe_inprocess_winrt_ocr_com());
         let (text_opt, cleared, count) = extract_and_process_ocr_batch_from_json(
             r#"{"batchTexts":["papua raya selatan\r\n\r\nhincfia"]}"#,
         );

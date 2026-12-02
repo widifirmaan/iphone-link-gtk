@@ -13,11 +13,11 @@ use idevice::{
     lockdown::LockdownClient,
     mobile_image_mounter::ImageMounter,
     provider::{IdeviceProvider as _, UsbmuxdProvider},
-    remote_pairing::RemotePairingClient,
+    remote_pairing::{RemotePairingClient, RpPairingSocket},
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
-    ReadWrite,
+    IdeviceService as _, ReadWrite, RsdService as _,
 };
 
 use crate::ddi::{self, Kind};
@@ -128,7 +128,7 @@ pub struct Link {
     pub rsd_port: u16,
     pub wifi: bool,
     pub provider: Option<UsbmuxdProvider>,
-    pub _control: Option<RemotePairingClient<Box<dyn ReadWrite>>>,
+    pub _control: Option<RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>>,
 }
 
 pub async fn usbmux() -> Result<UsbmuxdConnection, String> {
@@ -140,22 +140,6 @@ pub async fn usbmux() -> Result<UsbmuxdConnection, String> {
 
 pub(crate) async fn check_developer_mode_enabled(provider: &UsbmuxdProvider) -> bool {
     tokio::time::timeout(Duration::from_secs(8), async move {
-        // Primary check via Lockdown (`com.apple.security.mac.amfi` -> `DeveloperModeStatus`)
-        if let Ok(mut lockdown) = LockdownClient::connect(provider).await {
-            let pairing_opt = provider.get_pairing_file().await.ok();
-            if let Some(ref pf) = pairing_opt {
-                let _ = lockdown.start_session(pf).await;
-            }
-            if let Ok(status) = lockdown.get_developer_mode_status().await {
-                if !status {
-                    if let Ok(mut amfi) = AmfiClient::connect(provider).await {
-                        let _ = amfi.reveal_developer_mode_option_in_ui().await;
-                    }
-                }
-                return status;
-            }
-        }
-        // Secondary check via AMFI Lockdown service (`com.apple.amfi.lockdown`, action=3)
         let Ok(mut amfi) = AmfiClient::connect(provider).await else {
             return true;
         };
@@ -354,7 +338,7 @@ pub async fn ensure_ddi_with_rsd<P: idevice::provider::RsdProvider>(
 
     match kind {
         Kind::Cryptex => {
-            let manifest_val = plist::from_bytes(&files.build_manifest)
+            let manifest_val = plist::from_bytes::<plist::Value>(&files.build_manifest)
                 .map_err(|e| format!("BuildManifest.plist tidak valid: {e}"))?;
             let manifest = manifest_val
                 .into_dictionary()
@@ -371,7 +355,7 @@ pub async fn ensure_ddi_with_rsd<P: idevice::provider::RsdProvider>(
             );
             let mount_started = std::time::Instant::now();
             let mut last_logged_quartile: u8 = 0;
-            let mut last_ui_bytes: usize = 0;
+            let mut last_ui_bytes: u64 = 0;
             let mut upload_started_at: Option<std::time::Instant> = None;
 
             tokio::time::timeout(
@@ -554,7 +538,7 @@ pub async fn info(udid: &str) -> Result<Info, String> {
         .get_pairing_file()
         .await
         .ok()
-        .or_else(|| idevice::provider::PairingFile::load_from_lockdown_dir(udid));
+        .or_else(|| crate::load_lockdown_pairing_file(udid));
     if let Some(pairing) = pairing_opt {
         if lockdown.start_session(&pairing).await.is_ok() {
             let post = read_info(&mut lockdown).await;
@@ -703,7 +687,7 @@ impl Link {
         rsd_port: u16,
         wifi: bool,
         provider: Option<UsbmuxdProvider>,
-        control: Option<RemotePairingClient<Box<dyn ReadWrite>>>,
+        control: Option<RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>>,
     ) -> Result<Self, String> {
         let s = adapter
             .connect(rsd_port)
@@ -830,7 +814,7 @@ pub(crate) mod tests {
     }
 
     fn write_usbmux_resp(s: &mut std::net::TcpStream, dict: plist::Dictionary) {
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
         let total = (16 + body.len()) as u32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&total.to_le_bytes());
@@ -852,7 +836,7 @@ pub(crate) mod tests {
     }
 
     fn write_len_plist(s: &mut std::net::TcpStream, dict: plist::Dictionary) {
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
         let len = body.len() as u32;
         s.write_all(&len.to_be_bytes()).unwrap();
         s.write_all(&body).unwrap();
@@ -897,7 +881,7 @@ pub(crate) mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("HOST-1".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("BUID-1".into()));
-                                    let pair_bytes = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let pair_bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(pair_bytes));
                                     write_usbmux_resp(&mut s, resp);
@@ -1238,7 +1222,7 @@ pub(crate) mod tests {
         identity.insert("Manifest".into(), plist::Value::Dictionary(manifest_dict));
         let mut bm_root = plist::Dictionary::new();
         bm_root.insert("BuildIdentities".into(), plist::Value::Array(vec![plist::Value::Dictionary(identity)]));
-        let bm_bytes = plist::to_bytes_xml(&plist::Value::Dictionary(bm_root)).unwrap();
+        let bm_bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(bm_root)).unwrap();
 
         // 1) Local Mock HTTP DDI Asset Server (serves all 5 Cryptex1 files offline)
         let ddi_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1305,7 +1289,7 @@ pub(crate) mod tests {
 
             let mut resp_dict = plist::Dictionary::new();
             resp_dict.insert("Cryptex1,Ticket".into(), plist::Value::Data(ticket_for_tss));
-            let xml = plist::to_bytes_xml(&plist::Value::Dictionary(resp_dict)).unwrap();
+            let xml = crate::plist_to_bytes_xml(&plist::Value::Dictionary(resp_dict)).unwrap();
             let mut full = b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=".to_vec();
             full.extend_from_slice(&xml);
             write_http_response(&mut s, "200 OK", &full);
@@ -1539,7 +1523,7 @@ pub(crate) mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("M3-HOST".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("M3-BUID".into()));
-                                    let pair_bytes = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let pair_bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(pair_bytes));
                                     write_usbmux_resp(&mut s, resp);
@@ -1735,7 +1719,7 @@ pub(crate) mod tests {
         identity.insert("Manifest".into(), plist::Value::Dictionary(manifest_dict));
         let mut bm_root = plist::Dictionary::new();
         bm_root.insert("BuildIdentities".into(), plist::Value::Array(vec![plist::Value::Dictionary(identity)]));
-        let bm_bytes = plist::to_bytes_xml(&plist::Value::Dictionary(bm_root)).unwrap();
+        let bm_bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(bm_root)).unwrap();
 
         // 1) Local Mock HTTP DDI Asset Server (3 Personalized files)
         let ddi_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1788,7 +1772,7 @@ pub(crate) mod tests {
 
             let mut resp = plist::Dictionary::new();
             resp.insert("ApImg4Ticket".into(), plist::Value::Data(ticket_tss));
-            let xml = plist::to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
+            let xml = crate::plist_to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
             let mut full = b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=".to_vec();
             full.extend_from_slice(&xml);
             write_http_response(&mut s, "200 OK", &full);
@@ -1836,7 +1820,7 @@ pub(crate) mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("M3-H18".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("M3-B18".into()));
-                                    let pb = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let pb = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(pb));
                                     write_usbmux_resp(&mut s, resp);
@@ -2102,7 +2086,7 @@ pub(crate) mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("H-OFF".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("B-OFF".into()));
-                                    let pb = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let pb = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(pb));
                                     write_usbmux_resp(&mut s, resp);
@@ -2265,7 +2249,7 @@ pub(crate) mod tests {
             let (_req_line, _body) = read_http_request(&mut s);
             let mut resp = plist::Dictionary::new();
             resp.insert("Cryptex1,Ticket".into(), plist::Value::Data(ticket_tss));
-            let xml = plist::to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
+            let xml = crate::plist_to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
             let mut full = b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=".to_vec();
             full.extend_from_slice(&xml);
             write_http_response(&mut s, "200 OK", &full);

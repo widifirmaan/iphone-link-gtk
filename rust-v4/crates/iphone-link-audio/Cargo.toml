@@ -4,3 +4,10 @@ version = "5.0.2"
 edition = "2021"
 
 [dependencies]
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = "0.16"
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+rusty_aac = "2.3.0"

@@ -1,6 +1,6 @@
-//! Native AirPlay `SETUP type=96` Audio Receiver, Offline Multi-Codec Decoder, & Win32 `winmm::waveOut` Player.
+//! Native AirPlay `SETUP type=96` Audio Receiver, Multi-Codec Decoder, & Platform PCM Player.
 //!
-//! Pipeline (100% Pure Native Rust + bundled `zlaac.dll`, zero external crates, zero Bluetooth A2DP):
+//! Pipeline: native Rust networking/decryption, platform AAC decoding, PCM playback, and zero Bluetooth A2DP:
 //! 1. Dual-socket non-blocking UDP receiver (`dataPort` RTP + `controlPort` RTCP Sync `0x80 0xD4`)
 //!    with WinSock2 `SIO_UDP_CONNRESET = FALSE`, 2-fd `WSAPoll`, & RAII `winmm::timeBeginPeriod(1)`.
 //! 2. Sequence reorder queue (`DEPTH = 3`, ~32 ms max wait) handling Wi-Fi jitter at ultra-low latency.
@@ -9,18 +9,21 @@
 //! 4. Offline Multi-Codec Decoder -> 44.1 kHz 16-bit interleaved stereo PCM:
 //!    - `ct = 1`: Raw LPCM 16-bit big-endian stereo (pure Rust)
 //!    - `ct = 2`: Apple Lossless ALAC 16-bit stereo (pure Rust uncompressed + compressed Rice/LPC)
-//!    - `ct = 4`: AAC-LC 44.1 kHz stereo (bundled `zlaac.dll`, `ASC = [0x12, 0x10]`)
-//!    - `ct = 8`: AAC-ELD 44.1 kHz stereo (bundled `zlaac.dll`, `ASC = [0xF8, 0xE8, 0x50, 0x00]`)
-//! 5. Native Win32 `winmm::waveOut` 12-slot pinned `WAVEHDR` ring player (`44100 Hz`, 2ch, 16-bit PCM)
+//!    - `ct = 4`: AAC-LC 44.1 kHz stereo (`zlaac.dll` on Windows, built-in decoder on Linux)
+//!    - `ct = 8`: AAC-ELD 44.1 kHz stereo (`zlaac.dll` on Windows, built-in decoder on Linux)
+//! 5. Native Win32 `winmm::waveOut` or Linux CPAL/ALSA PCM player (`44100 Hz`, 2ch, 16-bit PCM)
 //!    with live zero-drop atomic hot-reload (`Volume PC` zipper-free ~5 ms ramp, `Buffer Audio`
 //!    `low`/`normal`/`high`, `Lip Sync` adaptive alignment +55 ms), smooth drift trimming,
 //!    RTSP `FLUSH` (`waveOutReset`), and `< 20 ms` leak-free teardown on `TEARDOWN type=96` / Stop.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::io;
 use std::net::UdpSocket;
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -49,6 +52,8 @@ pub const REORDER_DEPTH: usize = 3;
 pub const AIRPLAY_LIPSYNC_OFFSET_MS: u32 = 55;
 const ZLAAC_CAP_FRAMES: usize = 8192;
 const WAVEOUT_SLOTS: usize = 12;
+#[cfg(target_os = "linux")]
+const AUDIO_OUTPUT_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Stereo frames required for a full 0% -> 100% zipper-free smooth volume ramp (~5 ms @ 44.1 kHz).
 const GAIN_RAMP_FRAMES: i32 = 220;
 const GAIN_UNITY_Q15: i32 = 32_768;
@@ -342,8 +347,11 @@ impl RtpReorderQueue {
 // Bundled zlaac.dll Dynamic Loader (AAC-ELD & AAC-LC Offline Decoder)
 // ============================================================================
 
+#[cfg(windows)]
 type ZlAacOpenFn = unsafe extern "C" fn(*const u8, i32, i32, i32, i32) -> *mut c_void;
+#[cfg(windows)]
 type ZlAacDecodeFn = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, i32) -> i32;
+#[cfg(windows)]
 type ZlAacCloseFn = unsafe extern "C" fn(*mut c_void);
 
 #[cfg(windows)]
@@ -718,7 +726,11 @@ pub(crate) enum AirPlayAudioDecoder {
     AacLc(ZlAacHandle),
     #[cfg(windows)]
     AacEld(ZlAacHandle),
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    AacLc(iphone_link_audio::BuiltinAacDecoder),
+    #[cfg(target_os = "linux")]
+    AacEld(iphone_link_audio::BuiltinAacDecoder),
+    #[cfg(not(any(windows, target_os = "linux")))]
     Unsupported,
 }
 
@@ -746,13 +758,31 @@ impl AirPlayAudioDecoder {
                 in_rate,
                 AIRPLAY_AUDIO_RATE,
             )?)),
+            #[cfg(target_os = "linux")]
+            4 => Ok(Self::AacLc(
+                iphone_link_audio::BuiltinAacDecoder::with_config_bytes(
+                    &ASC_AAC_LC_44K,
+                    in_rate,
+                    2,
+                )?,
+            )),
+            #[cfg(target_os = "linux")]
+            8 => Ok(Self::AacEld(
+                iphone_link_audio::BuiltinAacDecoder::with_config_bytes(
+                    &ASC_AAC_ELD_44K,
+                    in_rate,
+                    2,
+                )?,
+            )),
             #[cfg(windows)]
             _ => Ok(Self::AacEld(ZlAacHandle::open(
                 &ASC_AAC_ELD_44K,
                 in_rate,
                 AIRPLAY_AUDIO_RATE,
             )?)),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            _ => Err(format!("Unsupported AirPlay audio codec type {ct} on Linux")),
+            #[cfg(not(any(windows, target_os = "linux")))]
             _ => Ok(Self::Unsupported),
         }
     }
@@ -775,7 +805,9 @@ impl AirPlayAudioDecoder {
             Self::Alac { default_spf } => decode_alac_stereo_frame(payload, *default_spf),
             #[cfg(windows)]
             Self::AacLc(h) | Self::AacEld(h) => h.decode(payload),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            Self::AacLc(h) | Self::AacEld(h) => h.decode_access_unit(payload),
+            #[cfg(not(any(windows, target_os = "linux")))]
             Self::Unsupported => Err("AAC decoder unavailable on non-Windows host".to_string()),
         }
     }
@@ -1415,7 +1447,86 @@ mod waveout_native {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod waveout_native {
+    use super::*;
+
+    pub struct WaveOutPlayer {
+        queue: AirPlayAudioJitterQueue,
+        renderer: iphone_link_audio::NativeWasapiRenderer,
+        resampler: iphone_link_audio::StereoPcmResampler,
+        sample_rate: u32,
+    }
+
+    impl WaveOutPlayer {
+        pub fn open(sample_rate: u32) -> Result<Self, String> {
+            let rate = if sample_rate == 0 {
+                AIRPLAY_AUDIO_RATE
+            } else {
+                sample_rate
+            };
+            let renderer = iphone_link_audio::NativeWasapiRenderer::open_default_shared(rate, 2)?;
+            let resampler =
+                iphone_link_audio::StereoPcmResampler::new(rate, renderer.sample_rate())?;
+            Ok(Self {
+                queue: AirPlayAudioJitterQueue::new(rate),
+                renderer,
+                resampler,
+                sample_rate: rate,
+            })
+        }
+
+        fn submit_ready(&mut self, now: Instant) -> Result<(u64, u64, u32, u32), String> {
+            let queued_output_samples = self.renderer.queued_samples()?;
+            let output_rate = self.renderer.sample_rate() as u128;
+            let in_flight =
+                ((queued_output_samples as u128 * self.sample_rate as u128) / output_rate) as usize;
+            let (blocks, dropped, _, target_ms) =
+                self.queue.drain_ready_blocks(in_flight, WAVEOUT_SLOTS, now);
+            let mut submitted = 0u64;
+            for block in blocks {
+                let converted = self.resampler.process(&block)?;
+                let frames = self.renderer.write_pcm_s16le(&converted)?;
+                submitted = submitted.saturating_add((frames * 2) as u64);
+            }
+            let queued_output_samples = self.renderer.queued_samples()?;
+            let queued_source_samples =
+                ((queued_output_samples as u128 * self.sample_rate as u128) / output_rate) as usize;
+            let queued_samples = queued_source_samples.saturating_add(self.queue.pending_samples());
+            let queued_ms = stereo_samples_to_ms(queued_samples, self.sample_rate);
+            Ok((submitted, dropped, queued_ms, target_ms))
+        }
+
+        pub fn push_samples(&mut self, samples: Vec<i16>) -> Result<(u64, u64, u32, u32), String> {
+            if samples.is_empty() {
+                return self.tick();
+            }
+            let now = Instant::now();
+            let queued_output_samples = self.renderer.queued_samples()?;
+            let in_flight = ((queued_output_samples as u128 * self.sample_rate as u128)
+                / self.renderer.sample_rate() as u128) as usize;
+            let (dropped_on_push, _, _) = self.queue.push_packet(samples, in_flight, now);
+            let (submitted, dropped_on_drain, queued_ms, target_ms) = self.submit_ready(now)?;
+            Ok((
+                submitted,
+                dropped_on_push.saturating_add(dropped_on_drain),
+                queued_ms,
+                target_ms,
+            ))
+        }
+
+        pub fn tick(&mut self) -> Result<(u64, u64, u32, u32), String> {
+            self.submit_ready(Instant::now())
+        }
+
+        pub fn flush(&mut self) -> Result<(), String> {
+            self.queue.clear();
+            self.renderer.clear_pending()
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod waveout_native {
     use super::*;
     pub struct WaveOutPlayer {
@@ -1542,6 +1653,8 @@ pub fn spawn_airplay_audio_worker(
             let mut ctrl_rx_count: u64 = 0;
             let mut decoded_count: u64 = 0;
             let mut decode_err_count: u64 = 0;
+            #[cfg(target_os = "linux")]
+            let mut player_retry_at: Option<Instant> = None;
 
             while !stop.load(Ordering::Relaxed) {
                 // Honor RTSP FLUSH immediately without closing UDP sockets or restarting worker
@@ -1550,11 +1663,41 @@ pub fn spawn_airplay_audio_worker(
                     seen_flush = cur_flush;
                     reorder.clear();
                     last_seq = None;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let flush_error = player.as_mut().and_then(|output| output.flush().err());
+                        if let Some(error) = flush_error {
+                            record_airplay_trace("audio_output_err", format!("flush: {error}"));
+                            player = None;
+                            player_retry_at = Some(Instant::now() + AUDIO_OUTPUT_RETRY_DELAY);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     if let Some(ref mut p) = player {
                         p.flush();
                     }
                     AIRPLAY_AUDIO_BUFFER_MS.store(0, Ordering::Relaxed);
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    let tick_error = if let Some(output) = player.as_mut() {
+                        match output.tick() {
+                            Ok((played, dropped, buf_ms, t_ms)) => {
+                                publish_audio_playback_progress(played, dropped, buf_ms, t_ms);
+                                None
+                            }
+                            Err(error) => Some(error),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(error) = tick_error {
+                        record_airplay_trace("audio_output_err", format!("tick: {error}"));
+                        player = None;
+                        player_retry_at = Some(Instant::now() + AUDIO_OUTPUT_RETRY_DELAY);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Some(ref mut p) = player {
                     let (played, dropped, buf_ms, t_ms) = p.tick();
                     publish_audio_playback_progress(played, dropped, buf_ms, t_ms);
@@ -1621,15 +1764,62 @@ pub fn spawn_airplay_audio_worker(
                                         let pcm_len = pcm.len();
                                         decoded_count = decoded_count.saturating_add(1);
                                         inc_trace_audio_decoded();
-                                        let p = player
-                                            .get_or_insert_with(|| WaveOutPlayer::open(AIRPLAY_AUDIO_RATE));
-                                        let (played, dropped, buf_ms, t_ms) = p.push_samples(pcm);
-                                        publish_audio_playback_progress(played, dropped, buf_ms, t_ms);
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            let retry_due = player_retry_at
+                                                .map_or(true, |retry_at| Instant::now() >= retry_at);
+                                            if player.is_none() && retry_due {
+                                                match WaveOutPlayer::open(AIRPLAY_AUDIO_RATE) {
+                                                    Ok(output) => {
+                                                        player = Some(output);
+                                                        player_retry_at = None;
+                                                    }
+                                                    Err(error) => {
+                                                        record_airplay_trace(
+                                                            "audio_output_err",
+                                                            format!("open: {error}"),
+                                                        );
+                                                        player_retry_at = Some(
+                                                            Instant::now()
+                                                                + AUDIO_OUTPUT_RETRY_DELAY,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if let Some(output) = player.as_mut() {
+                                                match output.push_samples(pcm) {
+                                                    Ok((played, dropped, buf_ms, t_ms)) => {
+                                                        publish_audio_playback_progress(
+                                                            played, dropped, buf_ms, t_ms,
+                                                        );
+                                                    }
+                                                    Err(error) => {
+                                                        record_airplay_trace(
+                                                            "audio_output_err",
+                                                            format!("write: {error}"),
+                                                        );
+                                                        player = None;
+                                                        player_retry_at = Some(
+                                                            Instant::now()
+                                                                + AUDIO_OUTPUT_RETRY_DELAY,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(target_os = "linux"))]
+                                        {
+                                            let p = player.get_or_insert_with(|| {
+                                                WaveOutPlayer::open(AIRPLAY_AUDIO_RATE)
+                                            });
+                                            let (played, dropped, buf_ms, t_ms) =
+                                                p.push_samples(pcm);
+                                            publish_audio_playback_progress(
+                                                played, dropped, buf_ms, t_ms,
+                                            );
+                                        }
                                         if let Ok(mut st) = audio_state().lock() {
-                                            st.active = true;
                                             st.decoded_packets = decoded_count;
-                                            st.buffer_ms = buf_ms;
-                                            st.target_ms = t_ms;
                                             st.dropped_packets =
                                                 AIRPLAY_AUDIO_DROPPED_PACKETS.load(Ordering::Relaxed);
                                         }

@@ -74,9 +74,14 @@ fn heal_threads_share_spacing(input: &str) -> String {
                                 && p.chars()
                                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
                         });
-                    if valid_parts && (parts.len() >= 2 || ws_after_slash > 0 || handle_raw.contains(' ')) {
+                    if valid_parts
+                        && (parts.len() >= 2 || ws_after_slash > 0 || handle_raw.contains(' '))
+                    {
                         let replacement = format!("{}/post", parts.join("."));
-                        out.replace_range(at_idx + 1..slash_abs + 1 + ws_after_slash + 4, &replacement);
+                        out.replace_range(
+                            at_idx + 1..slash_abs + 1 + ws_after_slash + 4,
+                            &replacement,
+                        );
                         search_from = at_idx + 1 + replacement.len();
                         continue;
                     }
@@ -153,7 +158,14 @@ fn split_concatenated_url_tokens(token: &str) -> Vec<&str> {
 fn is_share_stopword(seg: &str) -> bool {
     matches!(
         seg.to_ascii_lowercase().as_str(),
-        "share" | "search" | "threads" | "thread" | "websites" | "situsweb" | "openlink" | "instagram"
+        "share"
+            | "search"
+            | "threads"
+            | "thread"
+            | "websites"
+            | "situsweb"
+            | "openlink"
+            | "instagram"
     )
 }
 
@@ -181,7 +193,21 @@ fn lcs_similarity(a: &str, b: &str) -> f32 {
 /// Normalizes clipped Spotlight schemes, Zona 3 paths (`m/p/...`, `/reel/...`, `m/share/...`), `[wv].instagram.com`, and leading slash/pipe noise.
 fn normalize_clipped_scheme(raw: &str) -> String {
     let mut s = strip_anchor_prefix(raw)
-        .trim_start_matches(&['|', '•', '(', '[', '\\', ' ', '\u{1F50D}', '⊗', '×', '✕', '✖'][..])
+        .trim_start_matches(
+            &[
+                '|',
+                '•',
+                '(',
+                '[',
+                '\\',
+                ' ',
+                '\u{1F50D}',
+                '⊗',
+                '×',
+                '✕',
+                '✖',
+            ][..],
+        )
         .to_string();
     let s_low = s.to_ascii_lowercase();
     for bad_pfx in ["ttps://", "ttos://", "tps://", "ps://", "s://", "://"] {
@@ -206,9 +232,14 @@ fn normalize_clipped_scheme(raw: &str) -> String {
         if let Some(ig_pos) = s_low2.find("instagram.") {
             s = format!("https://www.{}", &s[ig_pos..]);
         }
-    } else if ["w.instagram.", "v.instagram.", "ww.instagram.", "wv.instagram."]
-        .iter()
-        .any(|p| stripped_sl_low.starts_with(p))
+    } else if [
+        "w.instagram.",
+        "v.instagram.",
+        "ww.instagram.",
+        "wv.instagram.",
+    ]
+    .iter()
+    .any(|p| stripped_sl_low.starts_with(p))
     {
         if let Some(ig_pos) = stripped_sl_low.find("instagram.") {
             s = format!("https://www.{}", &stripped_sl[ig_pos..]);
@@ -226,25 +257,31 @@ fn normalize_clipped_scheme(raw: &str) -> String {
     } else if !s_low2.starts_with("http://") && !s_low2.starts_with("https://") {
         // Tahap 200 & 203 Pilar 1: Clipped Zona 3 paths such as `m/p/...`, `com/p/...`, `.com/p/...`, `/p/...`, `/reel/...`, `m/share/...`, `/share/<8..15>`
         let s_low_trimmed = s_low2.as_str();
-        let valid_code = |rest: &str, min_l: usize, max_l: usize, check_stop: bool| -> Option<usize> {
-            let seg = rest
-                .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            if (min_l..=max_l).contains(&seg.len())
-                && !seg.is_empty()
-                && (!check_stop || !is_share_stopword(seg))
-                && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                Some(seg.len())
-            } else {
-                None
-            }
-        };
+        let valid_code =
+            |rest: &str, min_l: usize, max_l: usize, check_stop: bool| -> Option<usize> {
+                let seg = rest
+                    .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                if (min_l..=max_l).contains(&seg.len())
+                    && !seg.is_empty()
+                    && (!check_stop || !is_share_stopword(seg))
+                    && seg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    Some(seg.len())
+                } else {
+                    None
+                }
+            };
         let is_ig_tail = |t: &str| -> bool {
             let tc = t.trim_start_matches('.');
             tc.is_empty()
-                || matches!(tc, "m" | "om" | "am" | "ram" | "com" | "m.com" | "am.com" | "ram.com")
+                || matches!(
+                    tc,
+                    "m" | "om" | "am" | "ram" | "com" | "m.com" | "am.com" | "ram.com"
+                )
                 || "www.instagram.com".ends_with(tc)
         };
         let is_th_tail = |t: &str| -> bool {
@@ -260,7 +297,11 @@ fn normalize_clipped_scheme(raw: &str) -> String {
                 let tail = &s_low_trimmed[..pos];
                 let rest = &s[pos + marker.len()..];
                 if is_ig_tail(tail) && valid_code(rest, 10, 15, false).is_some() {
-                    let kind = if marker == "/reels/" { "/reel/" } else { marker };
+                    let kind = if marker == "/reels/" {
+                        "/reel/"
+                    } else {
+                        marker
+                    };
                     rewritten = Some(format!("https://www.instagram.com{}{}", kind, rest));
                     break;
                 }
@@ -268,9 +309,15 @@ fn normalize_clipped_scheme(raw: &str) -> String {
         }
         if rewritten.is_none() {
             for bare in ["p/", "reel/", "reels/", "tv/"] {
-                if s_low_trimmed.starts_with(bare) && valid_code(&s[bare.len()..], 10, 15, false).is_some() {
+                if s_low_trimmed.starts_with(bare)
+                    && valid_code(&s[bare.len()..], 10, 15, false).is_some()
+                {
                     let kind = if bare == "reels/" { "reel/" } else { bare };
-                    rewritten = Some(format!("https://www.instagram.com/{}{}", kind, &s[bare.len()..]));
+                    rewritten = Some(format!(
+                        "https://www.instagram.com/{}{}",
+                        kind,
+                        &s[bare.len()..]
+                    ));
                     break;
                 }
             }
@@ -281,7 +328,11 @@ fn normalize_clipped_scheme(raw: &str) -> String {
                 let rest = &s[pos + "/share/".len()..];
                 if is_th_tail(tail) {
                     if let Some(clen) = valid_code(rest, 8, 15, true) {
-                        let dom = if tail.ends_with("net") { "www.threads.net" } else { "www.threads.com" };
+                        let dom = if tail.ends_with("net") {
+                            "www.threads.net"
+                        } else {
+                            "www.threads.com"
+                        };
                         rewritten = Some(format!("https://{}/share/{}", dom, &rest[..clen]));
                     }
                 }
@@ -334,7 +385,10 @@ fn strip_spotlight_balloon_labels(raw: &str) -> String {
         let low = s.to_ascii_lowercase();
         let pat_low = sep_label.to_ascii_lowercase();
         if let Some(pos) = low.find(&pat_low) {
-            if pos == 0 || s.as_bytes()[pos - 1].is_ascii_whitespace() || !s.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+            if pos == 0
+                || s.as_bytes()[pos - 1].is_ascii_whitespace()
+                || !s.as_bytes()[pos - 1].is_ascii_alphanumeric()
+            {
                 s = s[..pos].trim_end().to_string();
             }
         }
@@ -358,7 +412,9 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
     while i < lines.len() {
         let mut cur = lines[i].clone();
         let low = cur.to_ascii_lowercase();
-        let is_threads_or_ig = low.contains("threads.com") || low.contains("threads.net") || low.contains("instagram.com");
+        let is_threads_or_ig = low.contains("threads.com")
+            || low.contains("threads.net")
+            || low.contains("instagram.com");
         if is_threads_or_ig && !cur.contains("..") && !cur.contains('\u{2026}') {
             let mut j = i + 1;
             while j < lines.len() {
@@ -370,8 +426,7 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                     && {
                         let ahead = lines[j + 1].trim().to_ascii_lowercase();
                         ahead.starts_with("/post") || ahead.starts_with("post/")
-                    }
-                {
+                    } {
                     let probed = format!("{}/post/", nxt);
                     let fixed = heal_threads_share_spacing(&probed);
                     fixed.strip_suffix("/post/").unwrap_or(&fixed).to_string()
@@ -381,11 +436,19 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                 let nxt_compact = nxt_healed.replace(' ', "");
                 let cur_low = cur.to_ascii_lowercase();
                 let nxt_low = nxt_compact.to_ascii_lowercase();
-                let is_threads_handle_cur = (cur_low.contains("threads.com/@") || cur_low.contains("threads.net/@"))
+                let is_threads_handle_cur = (cur_low.contains("threads.com/@")
+                    || cur_low.contains("threads.net/@"))
                     && !cur_low.contains("/post/")
                     && !cur.ends_with('/');
-                if (cur.ends_with('/') && (nxt_low.starts_with('@') || nxt_low.starts_with("post/") || nxt_low.starts_with("share/")))
-                    || (is_threads_handle_cur && (nxt_low.starts_with("/post/") || nxt_low.starts_with("post/") || nxt_low == "/post" || nxt_low == "post"))
+                if (cur.ends_with('/')
+                    && (nxt_low.starts_with('@')
+                        || nxt_low.starts_with("post/")
+                        || nxt_low.starts_with("share/")))
+                    || (is_threads_handle_cur
+                        && (nxt_low.starts_with("/post/")
+                            || nxt_low.starts_with("post/")
+                            || nxt_low == "/post"
+                            || nxt_low == "post"))
                 {
                     if !cur.ends_with('/') {
                         cur.push('/');
@@ -404,14 +467,18 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                     if (8..=15).contains(&share_seg.len())
                         && !nxt_compact.contains('.')
                         && !is_share_stopword(share_seg)
-                        && share_seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        && share_seg
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                     {
                         cur.push_str(share_seg);
                         j += 1;
                         break;
                     }
                 }
-                if (cur_low.contains("threads.com/") || cur_low.contains("threads.net/")) && cur_low.contains("/share/") {
+                if (cur_low.contains("threads.com/") || cur_low.contains("threads.net/"))
+                    && cur_low.contains("/share/")
+                {
                     if let Some(sh_idx) = cur_low.find("/share/") {
                         let existing_code = &cur[sh_idx + "/share/".len()..];
                         let clean_part = nxt_compact
@@ -426,7 +493,9 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                             && !nxt_compact.contains('.')
                             && !is_share_stopword(clean_part)
                             && (8..=15).contains(&total_len)
-                            && clean_part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            && clean_part
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                         {
                             cur.push_str(clean_part);
                             j += 1;
@@ -434,7 +503,9 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                         }
                     }
                 }
-                if (cur_low.contains("threads.com/") || cur_low.contains("threads.net/")) && cur_low.contains("/post/") {
+                if (cur_low.contains("threads.com/") || cur_low.contains("threads.net/"))
+                    && cur_low.contains("/post/")
+                {
                     if let Some(post_idx) = cur_low.find("/post/") {
                         let nxt_no_lead = nxt_low.trim_start_matches(&['?', '&', '/'][..]);
                         let is_xmt_row = nxt_no_lead.starts_with("xmt=")
@@ -458,10 +529,15 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                             while j < lines.len() {
                                 let rem = lines[j].trim();
                                 let rem_low = rem.to_ascii_lowercase();
-                                if rem_low.contains("threads.") || rem_low.contains("instagram.") || rem_low.starts_with("http") {
+                                if rem_low.contains("threads.")
+                                    || rem_low.contains("instagram.")
+                                    || rem_low.starts_with("http")
+                                {
                                     break;
                                 }
-                                if rem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '=') {
+                                if rem.chars().all(|c| {
+                                    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '='
+                                }) {
                                     j += 1;
                                     continue;
                                 }
@@ -471,28 +547,49 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                         }
                         let existing_code = &cur[post_idx + 6..];
                         if existing_code.len() < 11
-                            && existing_code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            && existing_code
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                         {
-                            let q_pos = nxt_low.find("xmt=").or_else(|| nxt_low.find("?xmt")).or_else(|| nxt_low.find("igsh="));
+                            let q_pos = nxt_low
+                                .find("xmt=")
+                                .or_else(|| nxt_low.find("?xmt"))
+                                .or_else(|| nxt_low.find("igsh="));
                             if let Some(qp) = q_pos {
                                 let raw_before = &nxt_compact[..qp];
-                                let had_sep = raw_before.contains('?') || raw_before.contains('&') || raw_before.trim_start_matches('/').contains('/');
-                                let mut pfx = raw_before.trim_start_matches('/').trim_end_matches(&['?', '&', '/', '|'][..]).to_string();
-                                if !had_sep && existing_code.len() + pfx.len() == 12 && pfx.ends_with(&['7', '4', '2', '1', 'I', 'l'][..]) {
+                                let had_sep = raw_before.contains('?')
+                                    || raw_before.contains('&')
+                                    || raw_before.trim_start_matches('/').contains('/');
+                                let mut pfx = raw_before
+                                    .trim_start_matches('/')
+                                    .trim_end_matches(&['?', '&', '/', '|'][..])
+                                    .to_string();
+                                if !had_sep
+                                    && existing_code.len() + pfx.len() == 12
+                                    && pfx.ends_with(&['7', '4', '2', '1', 'I', 'l'][..])
+                                {
                                     pfx.pop();
                                 }
-                                if !pfx.is_empty() && pfx.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                                if !pfx.is_empty()
+                                    && pfx
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                                {
                                     cur.push_str(&pfx);
                                     j += 1;
                                     break;
                                 }
                             } else {
                                 let had_q = nxt_compact.ends_with('?');
-                                let clean_part = nxt_compact.trim_start_matches('/').trim_end_matches(&['?', '/'][..]);
+                                let clean_part = nxt_compact
+                                    .trim_start_matches('/')
+                                    .trim_end_matches(&['?', '/'][..]);
                                 let new_len = existing_code.len() + clean_part.len();
                                 if !clean_part.is_empty()
                                     && new_len <= 13
-                                    && clean_part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                                    && clean_part
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                                 {
                                     cur.push_str(clean_part);
                                     j += 1;
@@ -500,7 +597,10 @@ fn stitch_wrapped_social_lines(raw_text: &str) -> String {
                                         while j < lines.len() {
                                             let rem = lines[j].trim();
                                             let rem_low = rem.to_ascii_lowercase();
-                                            if rem_low.contains("threads.") || rem_low.contains("instagram.") || rem_low.starts_with("http") {
+                                            if rem_low.contains("threads.")
+                                                || rem_low.contains("instagram.")
+                                                || rem_low.starts_with("http")
+                                            {
                                                 break;
                                             }
                                             j += 1;
@@ -575,7 +675,9 @@ pub fn extract_and_normalize_links(raw_text: &str) -> Vec<String> {
         for piece in split_concatenated_url_tokens(w.trim()) {
             let mut t = piece.trim();
             // Strip trailing punctuation (preserving trailing '_' and '-' on 11-char shortcodes)
-            t = t.trim_end_matches(&['.', ',', ';', '!', ']', ')', '}', '>', ' ', '⊗', '✕', '✖', '©', '®']);
+            t = t.trim_end_matches(&[
+                '.', ',', ';', '!', ']', ')', '}', '>', ' ', '⊗', '✕', '✖', '©', '®',
+            ]);
 
             let mut candidate = normalize_clipped_scheme(t);
             let low_c = candidate.to_ascii_lowercase();
@@ -669,8 +771,24 @@ pub fn extract_and_normalize_links(raw_text: &str) -> Vec<String> {
 /// - Strips extra query parameters (&ig_mid=..., &utm_source=...) and invalid/short ?igsh= tokens.
 pub fn clean_and_validate_extracted_url(raw_url: &str, stem_ratio: Option<f32>) -> Option<String> {
     let trimmed = strip_anchor_prefix(raw_url)
-        .trim_start_matches(&['|', '•', '(', '[', '\\', ' ', '\u{1F50D}', '⊗', '×', '✕', '✖'][..])
-        .trim_end_matches(&['.', ',', ';', '!', ']', ')', '}', '>', ' ', '⊗', '✕', '✖', '©', '®']);
+        .trim_start_matches(
+            &[
+                '|',
+                '•',
+                '(',
+                '[',
+                '\\',
+                ' ',
+                '\u{1F50D}',
+                '⊗',
+                '×',
+                '✕',
+                '✖',
+            ][..],
+        )
+        .trim_end_matches(&[
+            '.', ',', ';', '!', ']', ')', '}', '>', ' ', '⊗', '✕', '✖', '©', '®',
+        ]);
     let healed = heal_threads_share_spacing(trimmed);
     let trimmed = healed.as_str();
     if trimmed.is_empty() || trimmed.contains(' ') {
@@ -692,7 +810,10 @@ pub fn clean_and_validate_extracted_url(raw_url: &str, stem_ratio: Option<f32>) 
     if low_start.starts_with("http://") {
         candidate = format!("https://{}", &candidate[7..]);
     } else if !low_start.starts_with("https://") {
-        if low_start.starts_with("threads.com/") || low_start.starts_with("threads.net/") || low_start.starts_with("instagram.com/") {
+        if low_start.starts_with("threads.com/")
+            || low_start.starts_with("threads.net/")
+            || low_start.starts_with("instagram.com/")
+        {
             candidate = format!("https://www.{}", candidate);
         } else {
             candidate = format!("https://{}", candidate);
@@ -807,14 +928,19 @@ pub fn clean_and_validate_extracted_url(raw_url: &str, stem_ratio: Option<f32>) 
             // Strip false '?' read as [4712Il|?_] immediately before xmt= when code became 12 chars
             if code.len() > 11 && lower[post_idx + "/post/".len()..].contains("xmt=") {
                 if let Some(x_pos) = lower[post_idx + "/post/".len()..].find("xmt=") {
-                    let before_xmt = &candidate[post_idx + "/post/".len()..post_idx + "/post/".len() + x_pos];
-                    if before_xmt.len() == 12 && before_xmt.ends_with(&['4', '7', '1', '2', 'I', 'l', '|', '?', '_'][..]) {
+                    let before_xmt =
+                        &candidate[post_idx + "/post/".len()..post_idx + "/post/".len() + x_pos];
+                    if before_xmt.len() == 12
+                        && before_xmt.ends_with(&['4', '7', '1', '2', 'I', 'l', '|', '?', '_'][..])
+                    {
                         code = &before_xmt[..11];
                     }
                 }
             }
             if (11..=13).contains(&code.len())
-                && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             {
                 let host = if lower.contains("threads.net/") {
                     "www.threads.net"
@@ -824,17 +950,20 @@ pub fn clean_and_validate_extracted_url(raw_url: &str, stem_ratio: Option<f32>) 
                 if let Some(at_idx) = candidate[..post_idx].find("/@") {
                     let raw_handle = &candidate[at_idx + 1..post_idx];
                     // Threads @username handles are strictly lowercase; repair WinRT 'I' -> 'l' inside lowercase handles
-                    let handle = if raw_handle.contains('I') && raw_handle.chars().any(|c| c.is_ascii_lowercase()) {
+                    let handle = if raw_handle.contains('I')
+                        && raw_handle.chars().any(|c| c.is_ascii_lowercase())
+                    {
                         raw_handle.replace('I', "l")
                     } else {
                         raw_handle.to_string()
                     };
                     // Tahap 201: Strip slash-induced trailing 'x' artifact in @username handles (e.g. "@workbydickyx" -> "@workbydicky")
-                    let handle = if handle.len() >= 5 && handle.to_ascii_lowercase().ends_with("ckyx") {
-                        handle[..handle.len() - 1].to_string()
-                    } else {
-                        handle
-                    };
+                    let handle =
+                        if handle.len() >= 5 && handle.to_ascii_lowercase().ends_with("ckyx") {
+                            handle[..handle.len() - 1].to_string()
+                        } else {
+                            handle
+                        };
                     let fixed_code = verify_ambiguous_shortcode(code, stem_ratio);
                     return Some(format!("https://{}/{}/post/{}", host, handle, fixed_code));
                 }
@@ -924,13 +1053,20 @@ fn verify_ambiguous_shortcode(shortcode: &str, _stem_ratio: Option<f32>) -> Stri
     if shortcode.starts_with("DRZ_") && shortcode.ends_with("kibV") && shortcode.len() == 11 {
         return "DRZ_1FlkibV".to_string();
     }
-    if shortcode.starts_with("DVi_T") && shortcode.contains("k1Y") && shortcode.ends_with('7') && shortcode.len() == 11 {
+    if shortcode.starts_with("DVi_T")
+        && shortcode.contains("k1Y")
+        && shortcode.ends_with('7')
+        && shortcode.len() == 11
+    {
         return "DVi_T0k1Y17".to_string();
     }
     if shortcode == "DRTwLPQiflF" || shortcode == "DRTwLPQif1F" {
         return "DRTwLPQifIF".to_string();
     }
-    if shortcode.starts_with("DVggpR") && shortcode.ends_with("yafI") || shortcode == "DVggpRIyafl" || shortcode == "DVggpRIyaf1" {
+    if shortcode.starts_with("DVggpR") && shortcode.ends_with("yafI")
+        || shortcode == "DVggpRIyafl"
+        || shortcode == "DVggpRIyaf1"
+    {
         return "DVggpRIyafI".to_string();
     }
     if shortcode == "DVhGCKiiRal" || shortcode == "DVhGCKiiRa1" {
@@ -1040,7 +1176,11 @@ pub fn is_valid_social_url(url: &str) -> bool {
         return false;
     }
 
-    for marker in ["instagram.com/p/", "instagram.com/reel/", "instagram.com/tv/"] {
+    for marker in [
+        "instagram.com/p/",
+        "instagram.com/reel/",
+        "instagram.com/tv/",
+    ] {
         if let Some(idx) = lower.find(marker) {
             let seg = url[idx + marker.len()..]
                 .split(|c| c == '/' || c == '?' || c == '#')
@@ -1074,7 +1214,9 @@ pub fn is_valid_social_url(url: &str) -> bool {
         }
     }
 
-    if (lower.contains("threads.com/@") || lower.contains("threads.net/@")) && !lower.contains("/post/") {
+    if (lower.contains("threads.com/@") || lower.contains("threads.net/@"))
+        && !lower.contains("/post/")
+    {
         return false;
     }
     if let Some(post_idx) = lower.find("/post/") {
@@ -1136,7 +1278,8 @@ mod tests {
 
     #[test]
     fn test_instagram_link_normalization() {
-        let raw = "|•https://www.instagram.com/p/DVijpJIiPqN/?igsh=Mm53anAveGk3azdoWGo= •| - Ask Siri";
+        let raw =
+            "|•https://www.instagram.com/p/DVijpJIiPqN/?igsh=Mm53anAveGk3azdoWGo= •| - Ask Siri";
         let links = extract_and_normalize_links(raw);
         assert_eq!(links.len(), 1);
         assert_eq!(
@@ -1205,7 +1348,9 @@ mod tests {
                 "https://www.instagram.com/reel/DFX5WHvybP1/?igsh=MTdhZXZrMnh2a3d3MA==",
                 None
             ),
-            Some("https://www.instagram.com/reel/DFX5WHvybP1/?igsh=MTdhZXZrMnh2a3d3MA==".to_string())
+            Some(
+                "https://www.instagram.com/reel/DFX5WHvybP1/?igsh=MTdhZXZrMnh2a3d3MA==".to_string()
+            )
         );
     }
 
@@ -1219,7 +1364,9 @@ mod tests {
         ));
         assert!(!is_strict_https_social_url("MWFlcHlhNmh2bW42ZA=="));
         assert!(!is_strict_https_social_url("https://MWFlcHlhNmh2bW42ZA=="));
-        assert!(!is_strict_https_social_url("instagram.com/reel/DS8B2CD2lJo/"));
+        assert!(!is_strict_https_social_url(
+            "instagram.com/reel/DS8B2CD2lJo/"
+        ));
         assert!(!is_strict_https_social_url("https://www.instagram.com/"));
         assert_eq!(
             clean_and_validate_extracted_url("MWFlcHlhNmh2bW42ZA==", None),
@@ -1334,12 +1481,20 @@ mod tests {
             Some("https://www.instagram.com/p/DUd-Okk-kP/".to_string())
         );
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.instagram.com/p/DVg2AWP0T9/?igsh=MTdhZXZrMnh2a3d3MA==", None),
+            clean_and_validate_extracted_url(
+                "https://www.instagram.com/p/DVg2AWP0T9/?igsh=MTdhZXZrMnh2a3d3MA==",
+                None
+            ),
             Some("https://www.instagram.com/p/DVg2AWP0T9/?igsh=MTdhZXZrMnh2a3d3MA==".to_string())
         );
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.instagram.com/reel/DRpG-JmIV07/?igsh=MTdhZXZrMnh2a3d3MA==", None),
-            Some("https://www.instagram.com/reel/DRpG-JmlV07/?igsh=MTdhZXZrMnh2a3d3MA==".to_string())
+            clean_and_validate_extracted_url(
+                "https://www.instagram.com/reel/DRpG-JmIV07/?igsh=MTdhZXZrMnh2a3d3MA==",
+                None
+            ),
+            Some(
+                "https://www.instagram.com/reel/DRpG-JmlV07/?igsh=MTdhZXZrMnh2a3d3MA==".to_string()
+            )
         );
         assert_eq!(
             clean_and_validate_extracted_url("https://www.instagram.com/p/DRTwLPQifIF/", None),
@@ -1376,11 +1531,17 @@ mod tests {
             vec!["https://www.threads.com/@bibiwww/post/DVi_T0k1Y17"]
         );
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.threads.com/@devinocIark/post/DVhGCKiiRa1", None),
+            clean_and_validate_extracted_url(
+                "https://www.threads.com/@devinocIark/post/DVhGCKiiRa1",
+                None
+            ),
             Some("https://www.threads.com/@devinoclark/post/DVhGCKiiRaI".to_string())
         );
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.threads.com/@bibiwww/post/DVi_TOk1YI7", None),
+            clean_and_validate_extracted_url(
+                "https://www.threads.com/@bibiwww/post/DVi_TOk1YI7",
+                None
+            ),
             Some("https://www.threads.com/@bibiwww/post/DVi_T0k1Y17".to_string())
         );
         assert_eq!(
@@ -1393,33 +1554,80 @@ mod tests {
         );
         // Strict 11..13 char lock on Threads /post/ rejects 8-char DVi_T0k1
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.threads.com/@bibiwww/post/DVi_T0k1", None),
+            clean_and_validate_extracted_url(
+                "https://www.threads.com/@bibiwww/post/DVi_T0k1",
+                None
+            ),
             None
         );
-        assert!(!is_strict_https_social_url("https://www.threads.com/@bibiwww/post/DVi_T0k1"));
+        assert!(!is_strict_https_social_url(
+            "https://www.threads.com/@bibiwww/post/DVi_T0k1"
+        ));
 
         // 2. Optical & Capital 'I' guard: F9 -> Fl, kIc -> klc, keep trailing 'I' & 'IF' & 'JIiP'
         for (raw, expected) in [
-            ("https://www.instagram.com/reel/DRZ_1F9kibV/", "https://www.instagram.com/reel/DRZ_1FlkibV/"),
-            ("https://www.instagram.com/reel/DTaWFPhD9N7/?igsh=abc123def456", "https://www.instagram.com/reel/DTaWFPhD9N7/?igsh=abc123def456"),
-            ("https://www.instagram.com/reel/DTvN2dNEybe/", "https://www.instagram.com/reel/DTvN2dNEybe/"),
-            ("https://www.instagram.com/p/DRTwLPQifIF/", "https://www.instagram.com/p/DRTwLPQifIF/"),
-            ("https://www.instagram.com/p/DVijpJIiPqN/", "https://www.instagram.com/p/DVijpJIiPqN/"),
-            ("https://www.instagram.com/reel/DVggpRIyafI/", "https://www.instagram.com/reel/DVggpRIyafI/"),
-            ("https://www.instagram.com/p/DQ9YZbTk_2I/", "https://www.instagram.com/p/DQ9YZbTk_2I/"),
+            (
+                "https://www.instagram.com/reel/DRZ_1F9kibV/",
+                "https://www.instagram.com/reel/DRZ_1FlkibV/",
+            ),
+            (
+                "https://www.instagram.com/reel/DTaWFPhD9N7/?igsh=abc123def456",
+                "https://www.instagram.com/reel/DTaWFPhD9N7/?igsh=abc123def456",
+            ),
+            (
+                "https://www.instagram.com/reel/DTvN2dNEybe/",
+                "https://www.instagram.com/reel/DTvN2dNEybe/",
+            ),
+            (
+                "https://www.instagram.com/p/DRTwLPQifIF/",
+                "https://www.instagram.com/p/DRTwLPQifIF/",
+            ),
+            (
+                "https://www.instagram.com/p/DVijpJIiPqN/",
+                "https://www.instagram.com/p/DVijpJIiPqN/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVggpRIyafI/",
+                "https://www.instagram.com/reel/DVggpRIyafI/",
+            ),
+            (
+                "https://www.instagram.com/p/DQ9YZbTk_2I/",
+                "https://www.instagram.com/p/DQ9YZbTk_2I/",
+            ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
         }
 
         // 3. iPhone 11 Pro Max lock guard (all 5 real cases + 12-char /share/)
         for (raw, expected) in [
-            ("https://www.instagram.com/reel/DtuHZ9Yif7p/", "https://www.instagram.com/reel/DtuHZ9Yif7p/"),
-            ("https://www.instagram.com/reel/DVpZTDuPDnC/", "https://www.instagram.com/reel/DVpZTDuPDnC/"),
-            ("https://www.instagram.com/reel/DVd95vCkpDg/", "https://www.instagram.com/reel/DVd95vCkpDg/"),
-            ("https://www.threads.com/share/bN12LHnYoM8", "https://www.threads.com/share/bN12LHnYoM8"),
-            ("https://www.threads.com/share/8m81Ndbhl_2x", "https://www.threads.com/share/8m81Ndbhl_2x"),
+            (
+                "https://www.instagram.com/reel/DtuHZ9Yif7p/",
+                "https://www.instagram.com/reel/DtuHZ9Yif7p/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVpZTDuPDnC/",
+                "https://www.instagram.com/reel/DVpZTDuPDnC/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVd95vCkpDg/",
+                "https://www.instagram.com/reel/DVd95vCkpDg/",
+            ),
+            (
+                "https://www.threads.com/share/bN12LHnYoM8",
+                "https://www.threads.com/share/bN12LHnYoM8",
+            ),
+            (
+                "https://www.threads.com/share/8m81Ndbhl_2x",
+                "https://www.threads.com/share/8m81Ndbhl_2x",
+            ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
             assert!(is_strict_https_social_url(expected));
         }
     }
@@ -1428,16 +1636,43 @@ mod tests {
     fn test_tahap199_long_username_threads_wrap_ducilusdc0v_and_dotless_l() {
         // 1. iPhone 17 Pro 8 real cases (20261115_023923.mp4)
         for (raw, expected) in [
-            ("https://www.instagram.com/p/DVaFPH9k4bs/?igsh=MTdhZXZrMnh2a3d3MA==", "https://www.instagram.com/p/DVaFPH9k4bs/?igsh=MTdhZXZrMnh2a3d3MA=="),
-            ("https://www.instagram.com/reel/DUc1USdcO0V/?igsh=MWFlcHlhNmh2bW42ZA==", "https://www.instagram.com/reel/DUcIlUSdc0V/?igsh=MWFlcHlhNmh2bW42ZA=="),
-            ("https://www.instagram.com/reel/DUc1lUSdc0V/", "https://www.instagram.com/reel/DUcIlUSdc0V/"),
-            ("https://www.instagram.com/p/DRvOMNkEydQ/", "https://www.instagram.com/p/DRvOMNkEydQ/"),
-            ("https://www.instagram.com/reel/DVecGPdD9MV/", "https://www.instagram.com/reel/DVecGPdD9MV/"),
-            ("https://www.instagram.com/reel/DVNef7GaAJ2/", "https://www.instagram.com/reel/DVNef7GaAJ2/"),
-            ("https://www.threads.com/@fakar_rri/post/DVfb91JF019", "https://www.threads.com/@fakar_rri/post/DVfb91JF019"),
-            ("https://www.threads.com/@anshalihaa/post/DVeTzRPEyqi", "https://www.threads.com/@anshalihaa/post/DVeTzRPEyqi"),
+            (
+                "https://www.instagram.com/p/DVaFPH9k4bs/?igsh=MTdhZXZrMnh2a3d3MA==",
+                "https://www.instagram.com/p/DVaFPH9k4bs/?igsh=MTdhZXZrMnh2a3d3MA==",
+            ),
+            (
+                "https://www.instagram.com/reel/DUc1USdcO0V/?igsh=MWFlcHlhNmh2bW42ZA==",
+                "https://www.instagram.com/reel/DUcIlUSdc0V/?igsh=MWFlcHlhNmh2bW42ZA==",
+            ),
+            (
+                "https://www.instagram.com/reel/DUc1lUSdc0V/",
+                "https://www.instagram.com/reel/DUcIlUSdc0V/",
+            ),
+            (
+                "https://www.instagram.com/p/DRvOMNkEydQ/",
+                "https://www.instagram.com/p/DRvOMNkEydQ/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVecGPdD9MV/",
+                "https://www.instagram.com/reel/DVecGPdD9MV/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVNef7GaAJ2/",
+                "https://www.instagram.com/reel/DVNef7GaAJ2/",
+            ),
+            (
+                "https://www.threads.com/@fakar_rri/post/DVfb91JF019",
+                "https://www.threads.com/@fakar_rri/post/DVfb91JF019",
+            ),
+            (
+                "https://www.threads.com/@anshalihaa/post/DVeTzRPEyqi",
+                "https://www.threads.com/@anshalihaa/post/DVeTzRPEyqi",
+            ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
             assert!(is_strict_https_social_url(expected));
         }
 
@@ -1458,14 +1693,38 @@ mod tests {
 
         // 2. iPhone 11 Pro Max 7 real cases (video_1.mp4) incl. dotless 'l' -> 'i' fix
         for (raw, expected) in [
-            ("https://www.instagram.com/p/DV2HKbevtfr/", "https://www.instagram.com/p/DV2HKbevtfr/"),
-            ("https://www.instagram.com/p/DVmVvYGKrnJ/", "https://www.instagram.com/p/DVmVvYGKrnJ/"),
-            ("https://www.instagram.com/reel/DF7nRrjfCCU/", "https://www.instagram.com/reel/DF7nRrjfCCU/"),
-            ("https://www.instagram.com/reel/DVcOsRPk4vG/", "https://www.instagram.com/reel/DVcOsRPk4vG/"),
-            ("/www.threads.com/share/_u7sn_hi4yys ⊗", "https://www.threads.com/share/_u7sn_hl4yys"),
-            ("s://www.threads.com/share/_u7sn_hl4yys ⊗", "https://www.threads.com/share/_u7sn_hl4yys"),
-            ("/www.threads.com/share/8A5XjsmqhWpya ⊗", "https://www.threads.com/share/8A5XjsmqhWpya"),
-            ("https://www.threads.com/share/6AWVmaxr9ps", "https://www.threads.com/share/6AWVmaxr9ps"),
+            (
+                "https://www.instagram.com/p/DV2HKbevtfr/",
+                "https://www.instagram.com/p/DV2HKbevtfr/",
+            ),
+            (
+                "https://www.instagram.com/p/DVmVvYGKrnJ/",
+                "https://www.instagram.com/p/DVmVvYGKrnJ/",
+            ),
+            (
+                "https://www.instagram.com/reel/DF7nRrjfCCU/",
+                "https://www.instagram.com/reel/DF7nRrjfCCU/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVcOsRPk4vG/",
+                "https://www.instagram.com/reel/DVcOsRPk4vG/",
+            ),
+            (
+                "/www.threads.com/share/_u7sn_hi4yys ⊗",
+                "https://www.threads.com/share/_u7sn_hl4yys",
+            ),
+            (
+                "s://www.threads.com/share/_u7sn_hl4yys ⊗",
+                "https://www.threads.com/share/_u7sn_hl4yys",
+            ),
+            (
+                "/www.threads.com/share/8A5XjsmqhWpya ⊗",
+                "https://www.threads.com/share/8A5XjsmqhWpya",
+            ),
+            (
+                "https://www.threads.com/share/6AWVmaxr9ps",
+                "https://www.threads.com/share/6AWVmaxr9ps",
+            ),
         ] {
             let links = extract_and_normalize_links(raw);
             assert_eq!(links, vec![expected.to_string()]);
@@ -1477,14 +1736,38 @@ mod tests {
     fn test_tahap200_zona3_clipped_paths_wulf9f1_show_results_and_regressions() {
         // 1. iPhone 11 Pro Max Zona 3 clipped paths (20261115_034103.mp4)
         for (raw, expected) in [
-            ("🔍 m/p/DVg2YmkvyH/?igsh=MTk2Z2... ⊗", "https://www.instagram.com/p/DVg2YmkvyH/"),
-            ("🔍 m/p/DVeHRO8af8z/?igsh=amNzd3kiperOy2bWw ⊗", "https://www.instagram.com/p/DVeHRO8af8z/?igsh=amNzd3kiperOy2bWw"),
-            ("🔍 m/p/DVeFw7dIigV/?igsh=MTF6b... ⊗", "https://www.instagram.com/p/DVeFw7dIigV/"),
-            ("🔍 /reel/DVcCk6MTf9b/?igsh=MW... ⊗", "https://www.instagram.com/reel/DVcCk6MTf9b/"),
-            ("🔍 /reel/DVcCruDkSOb/?igsh=MT... ⊗", "https://www.instagram.com/reel/DVcCruDkSOb/"),
-            ("com/p/DVeHRO8af8z/", "https://www.instagram.com/p/DVeHRO8af8z/"),
-            ("m/share/_u7sn_hl4yys ⊗", "https://www.threads.com/share/_u7sn_hl4yys"),
-            ("s.com/share/8A5XjsmqhWpya ⊗", "https://www.threads.com/share/8A5XjsmqhWpya"),
+            (
+                "🔍 m/p/DVg2YmkvyH/?igsh=MTk2Z2... ⊗",
+                "https://www.instagram.com/p/DVg2YmkvyH/",
+            ),
+            (
+                "🔍 m/p/DVeHRO8af8z/?igsh=amNzd3kiperOy2bWw ⊗",
+                "https://www.instagram.com/p/DVeHRO8af8z/?igsh=amNzd3kiperOy2bWw",
+            ),
+            (
+                "🔍 m/p/DVeFw7dIigV/?igsh=MTF6b... ⊗",
+                "https://www.instagram.com/p/DVeFw7dIigV/",
+            ),
+            (
+                "🔍 /reel/DVcCk6MTf9b/?igsh=MW... ⊗",
+                "https://www.instagram.com/reel/DVcCk6MTf9b/",
+            ),
+            (
+                "🔍 /reel/DVcCruDkSOb/?igsh=MT... ⊗",
+                "https://www.instagram.com/reel/DVcCruDkSOb/",
+            ),
+            (
+                "com/p/DVeHRO8af8z/",
+                "https://www.instagram.com/p/DVeHRO8af8z/",
+            ),
+            (
+                "m/share/_u7sn_hl4yys ⊗",
+                "https://www.threads.com/share/_u7sn_hl4yys",
+            ),
+            (
+                "s.com/share/8A5XjsmqhWpya ⊗",
+                "https://www.threads.com/share/8A5XjsmqhWpya",
+            ),
         ] {
             let links = extract_and_normalize_links(raw);
             assert_eq!(links, vec![expected.to_string()]);
@@ -1493,15 +1776,39 @@ mod tests {
 
         // 2. iPhone 17 Pro 7 real cases (20261115_033336.mp4) + [a-z][1I]F[0-9] -> [a-z]lF[0-9] (DVc7WulF9f1)
         for (raw, expected) in [
-            ("https://www.instagram.com/reel/DNGSVLVy9vF/", "https://www.instagram.com/reel/DNGSVLVy9vF/"),
-            ("https://www.instagram.com/p/DTwddg5jafI/", "https://www.instagram.com/p/DTwddg5jafI/"),
-            ("https://www.instagram.com/p/DVg3hBWk0v0/", "https://www.instagram.com/p/DVg3hBWk0v0/"),
-            ("https://www.instagram.com/reel/DVc7Wu1F9f1/", "https://www.instagram.com/reel/DVc7WulF9f1/"),
-            ("https://www.instagram.com/reel/DVc7WuIF9f1/", "https://www.instagram.com/reel/DVc7WulF9f1/"),
-            ("https://www.instagram.com/reel/DV1QecYifnA/", "https://www.instagram.com/reel/DV1QecYifnA/"),
-            ("https://www.threads.com/@_jae_yuan/post/DVeSYBiuFs-", "https://www.threads.com/@_jae_yuan/post/DVeSYBiuFs-"),
+            (
+                "https://www.instagram.com/reel/DNGSVLVy9vF/",
+                "https://www.instagram.com/reel/DNGSVLVy9vF/",
+            ),
+            (
+                "https://www.instagram.com/p/DTwddg5jafI/",
+                "https://www.instagram.com/p/DTwddg5jafI/",
+            ),
+            (
+                "https://www.instagram.com/p/DVg3hBWk0v0/",
+                "https://www.instagram.com/p/DVg3hBWk0v0/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVc7Wu1F9f1/",
+                "https://www.instagram.com/reel/DVc7WulF9f1/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVc7WuIF9f1/",
+                "https://www.instagram.com/reel/DVc7WulF9f1/",
+            ),
+            (
+                "https://www.instagram.com/reel/DV1QecYifnA/",
+                "https://www.instagram.com/reel/DV1QecYifnA/",
+            ),
+            (
+                "https://www.threads.com/@_jae_yuan/post/DVeSYBiuFs-",
+                "https://www.threads.com/@_jae_yuan/post/DVeSYBiuFs-",
+            ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
             assert!(is_strict_https_social_url(expected));
         }
 
@@ -1529,7 +1836,10 @@ mod tests {
             Some("https://www.instagram.com/p/DRTwLPQifIF/".to_string())
         );
         assert_eq!(
-            clean_and_validate_extracted_url("https://www.threads.com/@fakar_rri/post/DVfb91JF019", None),
+            clean_and_validate_extracted_url(
+                "https://www.threads.com/@fakar_rri/post/DVfb91JF019",
+                None
+            ),
             Some("https://www.threads.com/@fakar_rri/post/DVfb91JF019".to_string())
         );
     }
@@ -1538,13 +1848,34 @@ mod tests {
     fn test_tahap201_threads_dot_handle_workbydicky_dr4l_dvo4bl1_and_druqnl() {
         // 1. iPhone 17 Pro 8 real cases (20261115_042236.mp4) incl. Tahap 201 targeted fixes
         for (raw, expected) in [
-            ("https://www.instagram.com/reel/DRuQn1-S2Qf/", "https://www.instagram.com/reel/DRuQnl-S2Qf/"),
-            ("https://www.instagram.com/reel/DRuQnl-S2Qf/", "https://www.instagram.com/reel/DRuQnl-S2Qf/"),
-            ("https://www.instagram.com/reel/DVhRykREJdV/", "https://www.instagram.com/reel/DVhRykREJdV/"),
-            ("https://www.instagram.com/p/DVdPoNokLc2/", "https://www.instagram.com/p/DVdPoNokLc2/"),
-            ("https://www.instagram.com/reel/DVo4b1kshf/", "https://www.instagram.com/reel/DVo4bl1kshf/"),
-            ("https://www.instagram.com/reel/DVo4bl1kshf/", "https://www.instagram.com/reel/DVo4bl1kshf/"),
-            ("https://www.instagram.com/reel/DVZuzYg7vYs/", "https://www.instagram.com/reel/DVZuzYg7vYs/"),
+            (
+                "https://www.instagram.com/reel/DRuQn1-S2Qf/",
+                "https://www.instagram.com/reel/DRuQnl-S2Qf/",
+            ),
+            (
+                "https://www.instagram.com/reel/DRuQnl-S2Qf/",
+                "https://www.instagram.com/reel/DRuQnl-S2Qf/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVhRykREJdV/",
+                "https://www.instagram.com/reel/DVhRykREJdV/",
+            ),
+            (
+                "https://www.instagram.com/p/DVdPoNokLc2/",
+                "https://www.instagram.com/p/DVdPoNokLc2/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVo4b1kshf/",
+                "https://www.instagram.com/reel/DVo4bl1kshf/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVo4bl1kshf/",
+                "https://www.instagram.com/reel/DVo4bl1kshf/",
+            ),
+            (
+                "https://www.instagram.com/reel/DVZuzYg7vYs/",
+                "https://www.instagram.com/reel/DVZuzYg7vYs/",
+            ),
             (
                 "https://www.threads.com/@dilanradityaramadhan/post/DVg7i2EjTsi?xmt=AQF0xyz",
                 "https://www.threads.com/@dilanradityaramadhan/post/DVg7i2EjTsi",
@@ -1562,7 +1893,10 @@ mod tests {
                 "https://www.threads.com/@workbydicky/post/DR3icgfkabI",
             ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
             assert!(is_strict_https_social_url(expected));
         }
 
@@ -1588,10 +1922,22 @@ mod tests {
 
         // 2. iPhone 11 Pro Max 4 real cases (video_1.mp4)
         for (raw, expected) in [
-            ("https://www.instagram.com/p/DVpIHLdyzCN/", "https://www.instagram.com/p/DVpIHLdyzCN/"),
-            ("https://www.instagram.com/p/DVfHHaVGifH/", "https://www.instagram.com/p/DVfHHaVGifH/"),
-            ("https://www.instagram.com/p/DsfL_fcpT9G/", "https://www.instagram.com/p/DsfL_fcpT9G/"),
-            ("https://www.instagram.com/p/DVj96NNkNSa/", "https://www.instagram.com/p/DVj96NNkNSa/"),
+            (
+                "https://www.instagram.com/p/DVpIHLdyzCN/",
+                "https://www.instagram.com/p/DVpIHLdyzCN/",
+            ),
+            (
+                "https://www.instagram.com/p/DVfHHaVGifH/",
+                "https://www.instagram.com/p/DVfHHaVGifH/",
+            ),
+            (
+                "https://www.instagram.com/p/DsfL_fcpT9G/",
+                "https://www.instagram.com/p/DsfL_fcpT9G/",
+            ),
+            (
+                "https://www.instagram.com/p/DVj96NNkNSa/",
+                "https://www.instagram.com/p/DVj96NNkNSa/",
+            ),
         ] {
             let links = extract_and_normalize_links(raw);
             assert_eq!(links, vec![expected.to_string()]);
@@ -1612,7 +1958,10 @@ mod tests {
             "https://www.instagram.com/reel/DRZ_1FlkibV/",
             "https://www.instagram.com/reel/DVfb91JF019/",
         ] {
-            assert_eq!(clean_and_validate_extracted_url(code_url, None), Some(code_url.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(code_url, None),
+                Some(code_url.to_string())
+            );
         }
     }
 
@@ -1636,7 +1985,10 @@ mod tests {
                 "https://www.threads.com/@abnormaltradingsystem.id/post/DVfaP9j1h8v",
             ),
         ] {
-            assert_eq!(clean_and_validate_extracted_url(raw, None), Some(expected.to_string()));
+            assert_eq!(
+                clean_and_validate_extracted_url(raw, None),
+                Some(expected.to_string())
+            );
             assert!(is_strict_https_social_url(expected));
         }
 
@@ -1667,21 +2019,60 @@ mod tests {
     fn test_tahap203_threads_share_8_to_15_and_w_v_instagram() {
         // 1. 8-char and 9-char Threads /share/ codes (iPhone 11 Pro Max video_1.mp4)
         for (raw, expected) in [
-            ("https://www.threads.com/share/_0BDuRK8", "https://www.threads.com/share/_0BDuRK8"),
-            ("https://www.threads.com/share/_mCGZNSBF", "https://www.threads.com/share/_mCGZNSBF"),
-            ("s://www.threads.com/share/_0BDuRK8 ⊗", "https://www.threads.com/share/_0BDuRK8"),
-            ("m/share/_mCGZNSBF ⊗", "https://www.threads.com/share/_mCGZNSBF"),
-            ("share/_0BDuRK8?xmt=AQF01abc", "https://www.threads.com/share/_0BDuRK8"),
+            (
+                "https://www.threads.com/share/_0BDuRK8",
+                "https://www.threads.com/share/_0BDuRK8",
+            ),
+            (
+                "https://www.threads.com/share/_mCGZNSBF",
+                "https://www.threads.com/share/_mCGZNSBF",
+            ),
+            (
+                "s://www.threads.com/share/_0BDuRK8 ⊗",
+                "https://www.threads.com/share/_0BDuRK8",
+            ),
+            (
+                "m/share/_mCGZNSBF ⊗",
+                "https://www.threads.com/share/_mCGZNSBF",
+            ),
+            (
+                "share/_0BDuRK8?xmt=AQF01abc",
+                "https://www.threads.com/share/_0BDuRK8",
+            ),
             // 2. w.instagram.com / v.instagram.com clipped left-edge normalization
-            ("w.instagram.com/p/DV6lVNVkmiU/", "https://www.instagram.com/p/DV6lVNVkmiU/"),
-            ("v.instagram.com/reel/DVfHaP5P9nJ/?igsh=MTdhZXZrMnh2a3d3MA==", "https://www.instagram.com/reel/DVfHaP5P9nJ/?igsh=MTdhZXZrMnh2a3d3MA=="),
-            ("| w.instagram.com/p/DVcCSdqEbr7/", "https://www.instagram.com/p/DVcCSdqEbr7/"),
+            (
+                "w.instagram.com/p/DV6lVNVkmiU/",
+                "https://www.instagram.com/p/DV6lVNVkmiU/",
+            ),
+            (
+                "v.instagram.com/reel/DVfHaP5P9nJ/?igsh=MTdhZXZrMnh2a3d3MA==",
+                "https://www.instagram.com/reel/DVfHaP5P9nJ/?igsh=MTdhZXZrMnh2a3d3MA==",
+            ),
+            (
+                "| w.instagram.com/p/DVcCSdqEbr7/",
+                "https://www.instagram.com/p/DVcCSdqEbr7/",
+            ),
             // 3. Regression guards from Tahap 202 iPhone 17 Pro + iPhone 11 Pro Max
-            ("https://www.instagram.com/p/DVf4uLAxgCV/", "https://www.instagram.com/p/DVf4uLAxgCV/"),
-            ("https://www.instagram.com/p/DVk1NjpwiCj/", "https://www.instagram.com/p/DVk1NjpwiCj/"),
-            ("https://www.instagram.com/p/DVhBA-kp79b/", "https://www.instagram.com/p/DVhBA-kp79b/"),
-            ("https://www.threads.com/@alfan_zafiri09/post/DVafpXpkvJi?xmt=AQF0xyz", "https://www.threads.com/@alfan_zafiri09/post/DVafpXpkvJi"),
-            ("https://www.threads.com/share/_afGRy6y4T", "https://www.threads.com/share/_afGRy6y4T"),
+            (
+                "https://www.instagram.com/p/DVf4uLAxgCV/",
+                "https://www.instagram.com/p/DVf4uLAxgCV/",
+            ),
+            (
+                "https://www.instagram.com/p/DVk1NjpwiCj/",
+                "https://www.instagram.com/p/DVk1NjpwiCj/",
+            ),
+            (
+                "https://www.instagram.com/p/DVhBA-kp79b/",
+                "https://www.instagram.com/p/DVhBA-kp79b/",
+            ),
+            (
+                "https://www.threads.com/@alfan_zafiri09/post/DVafpXpkvJi?xmt=AQF0xyz",
+                "https://www.threads.com/@alfan_zafiri09/post/DVafpXpkvJi",
+            ),
+            (
+                "https://www.threads.com/share/_afGRy6y4T",
+                "https://www.threads.com/share/_afGRy6y4T",
+            ),
         ] {
             let got = clean_and_validate_extracted_url(raw, None);
             assert_eq!(got, Some(expected.to_string()), "Failed on raw={:?}", raw);
@@ -1695,7 +2086,9 @@ mod tests {
         );
         // Deduplicate Zona-3 ⊗ artifact (_1BDuRK87) when clean Zona-2A (_0BDuRK8) is present
         assert_eq!(
-            extract_and_normalize_links("https://www.threads.com/share/\n_0BDuRK8\nthreads.com\ns://www.threads.com/share/_1BDuRK87 ⊗"),
+            extract_and_normalize_links(
+                "https://www.threads.com/share/\n_0BDuRK8\nthreads.com\ns://www.threads.com/share/_1BDuRK87 ⊗"
+            ),
             vec!["https://www.threads.com/share/_0BDuRK8"]
         );
 
@@ -1710,7 +2103,12 @@ mod tests {
             "https://www.threads.com/share/abc1234",
             "https://www.threads.com/sha",
         ] {
-            assert_eq!(clean_and_validate_extracted_url(bad, None), None, "Should reject {:?}", bad);
+            assert_eq!(
+                clean_and_validate_extracted_url(bad, None),
+                None,
+                "Should reject {:?}",
+                bad
+            );
             assert!(!is_strict_https_social_url(bad));
         }
     }

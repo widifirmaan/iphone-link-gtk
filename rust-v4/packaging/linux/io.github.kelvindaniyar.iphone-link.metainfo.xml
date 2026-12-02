@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kelvindaniyar.iphone-link</id>
+  <name>iPhone Link</name>
+  <summary>Connect and mirror your iPhone to GNOME</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      iPhone Link connects an iPhone to Linux/GNOME over USB or Wi-Fi, providing low-latency
+      screen mirroring, 120Hz touchpad and keyboard input bridging, AirPlay and Bluetooth A2DP
+      audio playback, clipboard and Share Sheet transfers, offline OCR and QR scanning, and
+      device diagnostics.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.kelvindaniyar.iphone-link.desktop</launchable>
+  <url type="homepage">https://github.com/kelvindaniyar/iphone-link</url>
+  <provides>
+    <binary>iphone-link</binary>
+  </provides>
+</component>

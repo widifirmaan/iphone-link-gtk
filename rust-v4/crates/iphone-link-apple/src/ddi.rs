@@ -5,9 +5,12 @@
 //! - iOS 27 and later: `Kind::Cryptex` (`Xcode_iOS_DDI_Cryptex`) installed over RemoteXPC `cryptexd`.
 //! - iOS 17 to 26: `Kind::Personalized` (`Xcode_iOS_DDI_Personalized`) mounted over `mobile_image_mounter`.
 //!
-//! Cache directory (neutral & permanent): `%LOCALAPPDATA%\iPhoneLink\ddi\<folder>`.
+//! Cache directory: Linux `$XDG_CACHE_HOME/iphone-link/ddi/<folder>` (or
+//! `~/.cache/iphone-link/ddi/<folder>`), Windows `%LOCALAPPDATA%\iPhoneLink\ddi\<folder>`.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Upstream repository base URL for Apple Developer Disk Images (`doronz88/DeveloperDiskImage`).
 /// Can be overridden at runtime or in offline tests via `IPHONE_LINK_DDI_BASE_URL`.
@@ -65,8 +68,7 @@ impl Kind {
     }
 }
 
-/// Primary writable cache directory for downloaded DDI assets:
-/// `IPHONE_LINK_DDI_DIR\<folder>` if override is set, otherwise `%LOCALAPPDATA%\iPhoneLink\ddi\<folder>`.
+/// Primary writable cache directory for downloaded DDI assets.
 pub fn cache_dir(kind: Kind) -> Result<PathBuf, String> {
     if let Some(override_dir) = std::env::var_os(ENV_DDI_DIR) {
         let s = override_dir.to_string_lossy();
@@ -74,27 +76,52 @@ pub fn cache_dir(kind: Kind) -> Result<PathBuf, String> {
             return Ok(PathBuf::from(s.trim()).join(kind.folder()));
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(local)
-            .join("iPhoneLink")
-            .join("ddi")
-            .join(kind.folder()));
+    #[cfg(not(windows))]
+    {
+        if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME") {
+            let cache_home = PathBuf::from(cache_home);
+            if cache_home.is_absolute() {
+                return Ok(cache_home
+                    .join("iphone-link")
+                    .join("ddi")
+                    .join(kind.folder()));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            if home.is_absolute() {
+                return Ok(home
+                    .join(".cache")
+                    .join("iphone-link")
+                    .join("ddi")
+                    .join(kind.folder()));
+            }
+        }
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        return Ok(PathBuf::from(home)
-            .join("AppData")
-            .join("Local")
-            .join("iPhoneLink")
-            .join("ddi")
-            .join(kind.folder()));
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return Ok(PathBuf::from(local)
+                .join("iPhoneLink")
+                .join("ddi")
+                .join(kind.folder()));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            return Ok(PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("iPhoneLink")
+                .join("ddi")
+                .join(kind.folder()));
+        }
     }
-    Err("LOCALAPPDATA / USERPROFILE tidak tersedia untuk menyimpan cache DDI.".into())
+    Err("Tidak menemukan direktori cache pengguna untuk menyimpan cache DDI.".into())
 }
 
 /// Candidate directories checked for DDI assets in strict priority order (first match wins):
 /// 1. `IPHONE_LINK_DDI_DIR` override (`<dir>/<folder>` and `<dir>`)
-/// 2. `%LOCALAPPDATA%\iPhoneLink\ddi\<folder>` (neutral permanent cache)
-/// 3. `%USERPROFILE%\.pymobiledevice3\<folder>` (read-only fallback if user already has it)
+/// 2. Platform cache directory (`XDG_CACHE_HOME` on Linux, `%LOCALAPPDATA%` on Windows)
+/// 3. `~/.pymobiledevice3/<folder>` (read-only fallback if user already has it)
 pub fn search_dirs(kind: Kind) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let has_override = if let Some(override_dir) = std::env::var_os(ENV_DDI_DIR) {
@@ -113,6 +140,24 @@ pub fn search_dirs(kind: Kind) -> Vec<PathBuf> {
     };
 
     if !has_override {
+        #[cfg(not(windows))]
+        if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".cache"))
+                    .filter(|path| path.is_absolute())
+            })
+        {
+            dirs.push(
+                cache_home
+                    .join("iphone-link")
+                    .join("ddi")
+                    .join(kind.folder()),
+            );
+        }
+        #[cfg(windows)]
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(
                 PathBuf::from(local)
@@ -121,7 +166,11 @@ pub fn search_dirs(kind: Kind) -> Vec<PathBuf> {
                     .join(kind.folder()),
             );
         }
-        if let Some(home) = std::env::var_os("USERPROFILE") {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        if let Some(home) = home {
             dirs.push(
                 PathBuf::from(home)
                     .join(".pymobiledevice3")
@@ -144,7 +193,7 @@ pub fn is_valid_ddi_dir(kind: Kind, dir: &Path) -> bool {
     if !kind.files().iter().all(|f| is_non_empty_file(&dir.join(f))) {
         return false;
     }
-    plist::from_file(dir.join("BuildManifest.plist"))
+    plist::from_file::<_, plist::Value>(dir.join("BuildManifest.plist"))
         .ok()
         .and_then(|v| v.into_dictionary())
         .is_some()
@@ -178,8 +227,8 @@ pub fn ddi_base_url() -> String {
 ///
 /// - If already present in `search_dirs(kind)` (valid `BuildManifest.plist` + non-empty assets),
 ///   returns that directory immediately without any network activity.
-/// - Otherwise downloads missing/invalid files atomically (`.part` -> `fs::rename`) via pure
-///   Win32 WinHTTP (`winhttp.dll`) into `cache_dir(kind)` (`%LOCALAPPDATA%\iPhoneLink\ddi\<folder>`).
+/// - Otherwise downloads missing/invalid files atomically (`.part` -> `fs::rename`) into
+///   `cache_dir(kind)`.
 /// - Progress callback receives `(percent: 10..=70, status_text)`.
 /// - On failure (e.g., offline), leaves zero `.part` files behind and returns a clear bilingual error.
 pub fn ensure_ddi_files_downloaded<F>(kind: Kind, mut on_progress: F) -> Result<PathBuf, String>
@@ -208,7 +257,7 @@ where
         let dest = target_dir.join(filename);
         let already_ok = if *filename == "BuildManifest.plist" {
             is_non_empty_file(&dest)
-                && plist::from_file(&dest)
+                && plist::from_file::<_, plist::Value>(&dest)
                     .ok()
                     .and_then(|v| v.into_dictionary())
                     .is_some()
@@ -238,7 +287,7 @@ where
         );
 
         let mut last_reported_bytes: u64 = 0;
-        let dl_res = crate::win_http::http_download_to_file_atomic(
+        let dl_res = http_download_to_file_atomic(
             &url,
             &dest,
             45_000,
@@ -280,7 +329,7 @@ where
         }
 
         if *filename == "BuildManifest.plist" {
-            let valid_manifest = plist::from_file(&dest)
+            let valid_manifest = plist::from_file::<_, plist::Value>(&dest)
                 .ok()
                 .and_then(|v| v.into_dictionary())
                 .is_some();
@@ -302,6 +351,100 @@ where
 
     on_progress(70, "Komponen Developer Disk Image siap dipasang ke iPhone.");
     Ok(target_dir)
+}
+
+fn http_download_to_file_atomic<F>(
+    url: &str,
+    destination: &Path,
+    timeout_ms: u64,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+        .map_err(|error| format!("Failed to create HTTP client: {error}"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| format!("HTTP download failed: {error}"))?;
+    let total = response.content_length();
+    let file_name = destination
+        .file_name()
+        .ok_or_else(|| "Download destination has no file name".to_string())?;
+    let mut part_name = file_name.to_os_string();
+    part_name.push(".part");
+    let part_path = destination.with_file_name(part_name);
+    match std::fs::remove_file(&part_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to clear stale temporary file {}: {error}",
+                part_path.display()
+            ));
+        }
+    }
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|error| format!("Failed to create {}: {error}", part_path.display()))?;
+
+    let download_result = (|| {
+        let mut downloaded = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = response
+                .read(&mut buffer)
+                .map_err(|error| format!("HTTP response read failed: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            file.write_all(&buffer[..count])
+                .map_err(|error| format!("Failed to write {}: {error}", part_path.display()))?;
+            downloaded = downloaded.saturating_add(count as u64);
+            on_progress(downloaded, total);
+        }
+        file.flush()
+            .and_then(|_| file.sync_all())
+            .map_err(|error| format!("Failed to flush {}: {error}", part_path.display()))?;
+        drop(file);
+
+        #[cfg(windows)]
+        if destination.exists() {
+            std::fs::remove_file(destination).map_err(|error| {
+                format!(
+                    "Failed to replace existing download {}: {error}",
+                    destination.display()
+                )
+            })?;
+        }
+        std::fs::rename(&part_path, destination).map_err(|error| {
+            format!(
+                "Failed to move completed download into {}: {error}",
+                destination.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(error) = download_result {
+        match std::fs::remove_file(&part_path) {
+            Ok(()) => return Err(error),
+            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(error);
+            }
+            Err(cleanup_error) => {
+                return Err(format!(
+                    "{error}; failed to remove temporary file {}: {cleanup_error}",
+                    part_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Raw bytes of a discovered DDI folder.

@@ -832,6 +832,8 @@ pub fn parse_github_releases_json(raw_json: &str, channel: &str) -> Result<Updat
 
     let mut setup_url = String::new();
     let mut win_zip_url = String::new();
+    let mut appimage_arch_url = String::new();
+    let mut appimage_any_url = String::new();
     let mut any_zip_url = String::new();
     let mut first_asset_url = String::new();
     if let Some(assets) = best_rel.get("assets").and_then(|v| v.as_array()) {
@@ -849,7 +851,14 @@ pub fn parse_github_releases_json(raw_json: &str, channel: &str) -> Result<Updat
             if first_asset_url.is_empty() {
                 first_asset_url = dl.to_string();
             }
-            if setup_url.is_empty() && nl.ends_with(".exe") && nl.contains("setup") {
+            if nl.ends_with(".appimage") {
+                if appimage_any_url.is_empty() {
+                    appimage_any_url = dl.to_string();
+                }
+                if appimage_arch_url.is_empty() && (nl.contains("x86_64") || nl.contains("amd64")) {
+                    appimage_arch_url = dl.to_string();
+                }
+            } else if setup_url.is_empty() && nl.ends_with(".exe") && nl.contains("setup") {
                 setup_url = dl.to_string();
             } else if nl.ends_with(".zip") {
                 if any_zip_url.is_empty() {
@@ -868,7 +877,17 @@ pub fn parse_github_releases_json(raw_json: &str, channel: &str) -> Result<Updat
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_ascii_lowercase().contains("program files")))
         .unwrap_or(false);
-    let chosen_dl = if installed_in_program_files && !setup_url.is_empty() {
+    let chosen_dl = if cfg!(target_os = "linux") {
+        if !appimage_arch_url.is_empty() {
+            appimage_arch_url
+        } else if !appimage_any_url.is_empty() {
+            appimage_any_url
+        } else if !release_url.is_empty() {
+            release_url.clone()
+        } else {
+            first_asset_url
+        }
+    } else if installed_in_program_files && !setup_url.is_empty() {
         setup_url
     } else if !win_zip_url.is_empty() {
         win_zip_url
@@ -959,10 +978,22 @@ pub fn check_github_updates_native(channel: &str, api_url_override: Option<&str>
     }
     #[cfg(not(windows))]
     {
-        let _ = target_url;
-        let mut fb = UpdateStateCache::default();
-        fb.set_offline_fallback(active_ch);
-        fb
+        let ua = format!("iphone-link/{CURRENT_VERSION}");
+        match iphone_link_apple::http_get_github_json(&target_url, 6_000, &ua) {
+            Ok((200, body)) => match parse_github_releases_json(&body, active_ch) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let mut fb = UpdateStateCache::default();
+                    fb.set_offline_fallback(active_ch);
+                    fb
+                }
+            },
+            _ => {
+                let mut fb = UpdateStateCache::default();
+                fb.set_offline_fallback(active_ch);
+                fb
+            }
+        }
     }
 }
 
@@ -1089,7 +1120,18 @@ mod tests {
         assert_eq!(stable_res.latest_version, "5.1.0");
         assert_eq!(stable_res.status, "update_available");
         assert!(!stable_res.offline_fallback);
-        assert!(stable_res.download_url.contains("Win64-Native-Rust-v5.1.0.zip") || stable_res.download_url.contains("v5.1.0-Setup.exe"));
+        #[cfg(target_os = "linux")]
+        assert!(
+            stable_res.download_url.contains("/releases/tag/v5.1.0")
+                || stable_res.download_url.ends_with(".AppImage"),
+            "unexpected Linux download_url: {}",
+            stable_res.download_url
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            stable_res.download_url.contains("Win64-Native-Rust-v5.1.0.zip")
+                || stable_res.download_url.contains("v5.1.0-Setup.exe")
+        );
         assert!(is_allowed_github_release_url(&stable_res.release_url));
 
         let beta_res = check_github_updates_native("beta", Some(&api_url));

@@ -26,7 +26,7 @@ pub const HEVC_NAL_VPS: u8 = 32;
 pub const HEVC_NAL_SPS: u8 = 33;
 pub const HEVC_NAL_PPS: u8 = 34;
 
-#[link(name = "kernel32")]
+#[cfg_attr(windows, link(name = "kernel32"))]
 extern "system" {
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
@@ -943,7 +943,7 @@ impl HevcPipelineConfig {
 // TAHAP 262 — PILAR 2: Unified Real COM LiveMfVideoDecoder (HEVC & H.264)
 // ============================================================================
 
-#[link(name = "ole32")]
+#[cfg_attr(windows, link(name = "ole32"))]
 extern "system" {
     fn CoTaskMemFree(pv: *mut c_void);
 }

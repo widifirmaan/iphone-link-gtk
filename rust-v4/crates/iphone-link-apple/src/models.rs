@@ -8,6 +8,7 @@ use idevice::{
     lockdown::LockdownClient,
     provider::IdeviceProvider as _,
     usbmuxd::{Connection, UsbmuxdAddr},
+    IdeviceService as _,
 };
 
 use crate::link::{block_on, read_info, usbmux};
@@ -120,6 +121,60 @@ pub fn resolve_apple_model(product_type: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, _)| *k == product_type)
         .map(|(_, v)| *v)
+}
+
+/// Returns physical portrait screen pixel dimensions `(width, height)` for known iPhone models
+/// (accepting either Apple `ProductType` e.g. `"iPhone15,5"` or marketing name e.g. `"iPhone 15 Plus"`).
+pub fn native_screen_dimensions_for_model(model_or_product_type: &str) -> Option<(u32, u32)> {
+    match model_or_product_type.trim() {
+        // 4.7" Home-Button 16:9 Retina HD
+        "iPhone8,1" | "iPhone9,1" | "iPhone9,3" | "iPhone10,1" | "iPhone10,4" | "iPhone12,8"
+        | "iPhone14,6" | "iPhone 6s" | "iPhone 7" | "iPhone 8" | "iPhone SE (2nd gen)"
+        | "iPhone SE (3rd gen)" => Some((750, 1334)),
+        // 5.5" Home-Button 16:9 Retina FHD
+        "iPhone8,2" | "iPhone9,2" | "iPhone9,4" | "iPhone10,2" | "iPhone10,5"
+        | "iPhone 6s Plus" | "iPhone 7 Plus" | "iPhone 8 Plus" => Some((1080, 1920)),
+        // 5.8" Super Retina
+        "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" | "iPhone X"
+        | "iPhone XS" | "iPhone 11 Pro" => Some((1125, 2436)),
+        // 6.1" Liquid Retina LCD
+        "iPhone11,8" | "iPhone12,1" | "iPhone XR" | "iPhone 11" => Some((828, 1792)),
+        // 6.5" Super Retina Max
+        "iPhone11,4" | "iPhone11,6" | "iPhone12,5" | "iPhone XS Max" | "iPhone 11 Pro Max" => {
+            Some((1242, 2688))
+        }
+        // 5.4" Mini OLED
+        "iPhone13,1" | "iPhone14,4" | "iPhone 12 mini" | "iPhone 13 mini" => Some((1080, 2340)),
+        // 6.1" Super Retina XDR (12..14 & 16e)
+        "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5"
+        | "iPhone 12" | "iPhone 12 Pro" | "iPhone 13" | "iPhone 13 Pro" | "iPhone 14"
+        | "iPhone 16e" => Some((1170, 2532)),
+        // 6.7" Super Retina XDR (12 Pro Max..14 Plus)
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" | "iPhone 12 Pro Max"
+        | "iPhone 13 Pro Max" | "iPhone 14 Plus" => Some((1284, 2778)),
+        // 6.1" Dynamic Island (14 Pro..16)
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" | "iPhone 14 Pro"
+        | "iPhone 15" | "iPhone 15 Pro" | "iPhone 16" => Some((1179, 2556)),
+        // 6.7" Dynamic Island (14 Pro Max..16 Plus)
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" | "iPhone 14 Pro Max"
+        | "iPhone 15 Plus" | "iPhone 15 Pro Max" | "iPhone 16 Plus" => Some((1290, 2796)),
+        // 6.3" Thin-bezel (16 Pro, 17, 17 Pro)
+        "iPhone17,1" | "iPhone18,1" | "iPhone18,3" | "iPhone 16 Pro" | "iPhone 17"
+        | "iPhone 17 Pro" => Some((1206, 2622)),
+        // 6.9" Thin-bezel Max (16 Pro Max, 17 Pro Max)
+        "iPhone17,2" | "iPhone18,2" | "iPhone 16 Pro Max" | "iPhone 17 Pro Max" => {
+            Some((1320, 2868))
+        }
+        // iPhone 17 Air
+        "iPhone18,4" | "iPhone 17 Air" => Some((1260, 2736)),
+        _ => None,
+    }
+}
+
+/// Returns physical portrait aspect ratio (`width / height`) for known iPhone models.
+pub fn native_screen_aspect_for_model(model_or_product_type: &str) -> Option<f64> {
+    native_screen_dimensions_for_model(model_or_product_type)
+        .map(|(w, h)| f64::from(w) / f64::from(h))
 }
 
 /// Classify screen cutout / aspect type from ProductType.
@@ -256,7 +311,7 @@ pub fn discover_devices_with_metadata(force_refresh: bool) -> Vec<DeviceMetadata
             }
 
             let paired = mux.get_pair_record(&d.udid).await.is_ok()
-                || idevice::provider::PairingFile::load_from_lockdown_dir(&d.udid).is_some();
+                || crate::load_lockdown_pairing_file(&d.udid).is_some();
             let provider = d.to_provider(addr.clone(), "iphone-link");
             let ld_info = tokio::time::timeout(Duration::from_millis(2000), async {
                 let Ok(mut ld) = LockdownClient::connect(&provider).await else {
@@ -268,7 +323,7 @@ pub fn discover_devices_with_metadata(force_refresh: bool) -> Vec<DeviceMetadata
                     .get_pairing_file()
                     .await
                     .ok()
-                    .or_else(|| idevice::provider::PairingFile::load_from_lockdown_dir(&d.udid));
+                    .or_else(|| crate::load_lockdown_pairing_file(&d.udid));
                 if let Some(pf) = pairing_opt {
                     if ld.start_session(&pf).await.is_ok() {
                         let post = read_info(&mut ld).await;
@@ -395,6 +450,11 @@ mod tests {
         assert_eq!(resolve_apple_model("iPhone15,2"), Some("iPhone 14 Pro"));
         assert_eq!(resolve_apple_model("iPad15,7"), Some("iPad (11th gen)"));
         assert_eq!(resolve_apple_model("Unknown99,1"), None);
+        assert_eq!(native_screen_dimensions_for_model("iPhone15,5"), Some((1290, 2796)));
+        assert_eq!(native_screen_dimensions_for_model("iPhone 15 Plus"), Some((1290, 2796)));
+        assert_eq!(native_screen_dimensions_for_model("iPhone18,1"), Some((1206, 2622)));
+        assert_eq!(native_screen_dimensions_for_model("iPhone14,6"), Some((750, 1334)));
+        assert!(native_screen_aspect_for_model("iPhone15,5").is_some_and(|a| (a - 1290.0 / 2796.0).abs() < 1e-6));
     }
 
     #[test]

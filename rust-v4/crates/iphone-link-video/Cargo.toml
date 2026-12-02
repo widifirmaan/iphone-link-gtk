@@ -4,3 +4,8 @@ version = "5.0.2"
 edition = "2021"
 
 [dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"

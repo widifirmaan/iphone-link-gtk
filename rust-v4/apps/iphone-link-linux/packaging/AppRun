@@ -1,8 +1,0 @@
-#!/bin/sh
-set -eu
-here=$(dirname "$(readlink -f "$0")")
-export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-if [ -d "$here/usr/lib" ]; then
-    export LD_LIBRARY_PATH="$here/usr/lib:${LD_LIBRARY_PATH:-}"
-fi
-exec "$here/usr/bin/iphone-link" "$@"

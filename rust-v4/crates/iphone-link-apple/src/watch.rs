@@ -9,6 +9,7 @@ use idevice::{
     springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
     tcp::handle::AdapterHandle,
     usbmuxd::Connection,
+    RsdService as _,
 };
 
 use crate::link::{block_on, usbmux};

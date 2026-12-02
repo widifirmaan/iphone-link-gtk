@@ -1187,10 +1187,6 @@ impl<S> std::fmt::Debug for TlsPskStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsPskStream<S> {
-    fn set_stream_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.inner.set_stream_nonblocking(nonblocking)
-    }
-
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1200,7 +1196,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsPskStream<S> {
         loop {
             if this.rx_plain_pos < this.rx_plain.len() {
                 let avail = this.rx_plain.len() - this.rx_plain_pos;
-                let take = buf.unfilled_mut().len().min(avail);
+                let take = buf.remaining().min(avail);
                 if take > 0 {
                     buf.put_slice(&this.rx_plain[this.rx_plain_pos..this.rx_plain_pos + take]);
                     this.rx_plain_pos += take;
@@ -1299,22 +1295,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsPskStream<S> {
 /// Non-blockingly drains incoming keepalive/event bytes from the Wi-Fi `RPPairing` control TCP
 /// socket so its kernel receive window stays open and the socket stays alive for hours.
 pub fn drain_rp_control_nonblocking(ctrl: &mut TcpStream) -> Result<usize, String> {
-    use std::io::Read;
-    let _ = ctrl.0.set_nonblocking(true);
     let mut total = 0usize;
     let mut buf = [0u8; 4096];
     for _ in 0..8 {
-        match ctrl.0.read(&mut buf) {
+        match ctrl.try_read(&mut buf) {
             Ok(0) => return Err("RPPairing control TCP peer closed (EOF)".into()),
             Ok(n) => total += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 break;
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("RPPairing control TCP error: {e}")),
         }
     }
@@ -3006,7 +2996,7 @@ pub async fn pair_usb_remotepairing_lockdown<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Ok(cl_plain) =
                     chacha20_poly1305_decrypt(&server_main_key, &nonce0, &cl_ct, &[])
                 {
-                    if let Ok(cl_json) = serde_json::from_slice(&cl_plain) {
+                    if let Ok(cl_json) = serde_json::from_slice::<serde_json::Value>(&cl_plain) {
                         if let Some(hk) = cl_json
                             .pointer("/response/_1/createRemoteUnlockKey/hostKey")
                             .and_then(|v| v.as_str())
@@ -3603,7 +3593,12 @@ async fn connect_real_rp_single(
         use std::os::windows::io::AsRawSocket;
         Some(data_sock.as_raw_socket() as usize)
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let raw_data_socket = {
+        use std::os::fd::AsRawFd;
+        Some(data_sock.as_raw_fd() as usize)
+    };
+    #[cfg(not(any(windows, unix)))]
     let raw_data_socket: Option<usize> = None;
 
     let tls_stream = tokio::time::timeout(

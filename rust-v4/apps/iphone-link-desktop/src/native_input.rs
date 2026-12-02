@@ -4,6 +4,7 @@
 //! Ctrl+Wheel pinch zoom, Ctrl->Cmd iOS shortcuts, 4-step Shift Latching typing, PIN-Input Safe Guard,
 //! and all 12 global shortcuts (`Ctrl+K`, `Ctrl+A/C/V/X/Z`, `Alt+H/M/C/V/B/R/D/L/U/Left`).
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
@@ -17,29 +18,36 @@ fn input_monotonic_ms() -> u64 {
 }
 
 use iphone_link_apple::hid::{
-    self, TouchStep, dispatch_physical_key_steps, dispatch_physical_key_usages,
-    dispatch_physical_touch, dispatch_physical_touch_steps, generate_ios_shortcut_steps,
+    self, TouchStep, dispatch_physical_key_steps_nonblocking,
+    dispatch_physical_key_usages_nonblocking, dispatch_physical_touch_nonblocking,
+    dispatch_physical_touch_steps_nonblocking, generate_ios_shortcut_steps,
     generate_key_steps_for_char, pinch_zoom_frames, record_typed_char,
 };
 use iphone_link_apple::mirror;
 use iphone_link_video::video_hwnd::{StageKeyEvent, StagePointerEvent};
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const i8) -> *mut c_void;
 }
 
+#[cfg(windows)]
 type FnTimePeriod = unsafe extern "system" fn(u32) -> u32;
 
+#[cfg(windows)]
 struct WinmmTimerFns {
     begin: Option<FnTimePeriod>,
     end: Option<FnTimePeriod>,
 }
 
+#[cfg(windows)]
 unsafe impl Send for WinmmTimerFns {}
+#[cfg(windows)]
 unsafe impl Sync for WinmmTimerFns {}
 
+#[cfg(windows)]
 fn winmm_timer() -> &'static WinmmTimerFns {
     static FNS: OnceLock<WinmmTimerFns> = OnceLock::new();
     FNS.get_or_init(|| unsafe {
@@ -58,12 +66,14 @@ fn winmm_timer() -> &'static WinmmTimerFns {
 }
 
 fn time_begin_1ms() {
+    #[cfg(windows)]
     if let Some(f) = winmm_timer().begin {
         unsafe { let _ = f(1); }
     }
 }
 
 fn time_end_1ms() {
+    #[cfg(windows)]
     if let Some(f) = winmm_timer().end {
         unsafe { let _ = f(1); }
     }
@@ -1045,7 +1055,7 @@ impl FluidTouchpadEngine {
                     }
                     for st in steps {
                         if !mirror::is_airplay_standalone_no_hid_active() {
-                            let _ = dispatch_physical_touch(st.contact, st.x, st.y);
+                            let _ = dispatch_physical_touch_nonblocking(st.contact, st.x, st.y);
                         }
                         if st.sleep_ms > 0 {
                             std::thread::sleep(Duration::from_millis(st.sleep_ms));
@@ -1122,7 +1132,7 @@ impl FluidTouchpadEngine {
         };
         if !steps.is_empty() && !mirror::is_airplay_standalone_no_hid_active() {
             for st in steps {
-                let _ = dispatch_physical_touch(st.contact, st.x, st.y);
+                let _ = dispatch_physical_touch_nonblocking(st.contact, st.x, st.y);
                 if st.sleep_ms > 0 {
                     std::thread::sleep(Duration::from_millis(st.sleep_ms));
                 }
@@ -1150,7 +1160,7 @@ pub fn dispatch_char_with_shift_latching(ch: char) -> bool {
     let ch_str = ch.encode_utf8(&mut s);
     record_typed_char(ch_str);
     if let Some(steps) = generate_key_steps_for_char(ch) {
-        return dispatch_physical_key_steps(&steps);
+        return dispatch_physical_key_steps_nonblocking(&steps);
     }
     false
 }
@@ -1169,8 +1179,8 @@ pub fn dispatch_nonchar_vk(vk: u16) -> bool {
         if vk == 0x0D {
             record_typed_char("\n");
         }
-        let sent_down = dispatch_physical_key_usages(&[usage]);
-        let _ = dispatch_physical_key_usages(&[]);
+        let sent_down = dispatch_physical_key_usages_nonblocking(&[usage]);
+        let _ = dispatch_physical_key_usages_nonblocking(&[]);
         return sent_down;
     }
     false
@@ -1230,7 +1240,7 @@ impl NativeInputRouter {
         if let GlobalShortcutAction::IosCmd(cmd_name) = action {
             if !mirror::is_airplay_standalone_no_hid_active() {
                 if let Some(steps) = generate_ios_shortcut_steps(cmd_name) {
-                    let _ = dispatch_physical_key_steps(&steps);
+                    let _ = dispatch_physical_key_steps_nonblocking(&steps);
                 }
             }
             return;
@@ -1257,13 +1267,13 @@ impl NativeInputRouter {
         match ev {
             StagePointerEvent::Down { hid_x, hid_y } => {
                 self.scroll_engine.cancel_active_touch();
-                let _ = dispatch_physical_touch(true, hid_x, hid_y);
+                let _ = dispatch_physical_touch_nonblocking(true, hid_x, hid_y);
             }
             StagePointerEvent::Move { hid_x, hid_y } => {
-                let _ = dispatch_physical_touch(true, hid_x, hid_y);
+                let _ = dispatch_physical_touch_nonblocking(true, hid_x, hid_y);
             }
             StagePointerEvent::Up { hid_x, hid_y } => {
-                let _ = dispatch_physical_touch(false, hid_x, hid_y);
+                let _ = dispatch_physical_touch_nonblocking(false, hid_x, hid_y);
             }
             StagePointerEvent::Wheel {
                 hid_x,
@@ -1285,7 +1295,7 @@ impl NativeInputRouter {
                             cfg.trackpad_speed_pct,
                         );
                         let _ = last;
-                        let _ = dispatch_physical_touch_steps(&steps);
+                        let _ = dispatch_physical_touch_steps_nonblocking(&steps);
                     }
                 } else {
                     let (stage_nx, stage_ny) = ios_hid_to_stage_norm(hid_x, hid_y, cfg.rotation_deg);
@@ -1298,7 +1308,7 @@ impl NativeInputRouter {
                             cfg.rotation_deg,
                         );
                         if !steps.is_empty() {
-                            let _ = dispatch_physical_touch_steps(&steps);
+                            let _ = dispatch_physical_touch_steps_nonblocking(&steps);
                         }
                     } else if delta_y != 0 {
                         self.scroll_engine.push_vertical_delta(

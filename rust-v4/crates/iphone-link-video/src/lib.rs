@@ -8,5 +8,7 @@ pub mod mf_decoder;
 pub mod nv12_hd_shader;
 pub mod shader_glass;
 pub mod video_hwnd;
+#[cfg(target_os = "linux")]
+pub mod linux_decoder;
 
 pub use video_hwnd::{StageKeyCallback, StageKeyEvent, StagePointerCallback, StagePointerEvent};

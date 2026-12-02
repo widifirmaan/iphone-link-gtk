@@ -366,10 +366,67 @@ fn bind_mdns_socket(ips: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
     Ok(sock)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn bind_mdns_socket(ips: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let reuse: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&reuse as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            (&reuse as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: MDNS_PORT.to_be(),
+        sin_addr: libc::in_addr { s_addr: 0 },
+        sin_zero: [0; 8],
+    };
+    if unsafe {
+        libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        return Err(err);
+    }
+
+    let sock = unsafe { UdpSocket::from_raw_fd(fd) };
+    let _ = sock.set_multicast_ttl_v4(255);
+    let _ = sock.set_multicast_loop_v4(true);
+    let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);
+    for ip in ips {
+        let _ = sock.join_multicast_v4(&MDNS_ADDR, ip);
+    }
+    Ok(sock)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn bind_mdns_socket(ips: &[Ipv4Addr]) -> std::io::Result<UdpSocket> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT))?;
     let _ = sock.set_multicast_ttl_v4(255);
+    let _ = sock.set_multicast_loop_v4(true);
     let _ = sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED);
     for ip in ips {
         let _ = sock.join_multicast_v4(&MDNS_ADDR, ip);

@@ -28,7 +28,10 @@ wifi_state.json
 # Development Reports & Packaging
 LAPORAN_PENGEMBANGAN/
 LAPORAN_*.md
-/packaging/
+packaging/
+!rust-v4/packaging/
+!rust-v4/packaging/linux/
+!rust-v4/packaging/linux/**
 *.egg-info/
 
 

@@ -13,20 +13,20 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
-use idevice::core_device::{
-    build_hvcc_record, build_keyframe_request, build_rtcp_rr_sdes_remb,
-    hevc_codec_string_from_sps, is_rtcp, parse_hevc_sps_dimensions_and_trim,
-    parse_rtcp_sender_report, split_annexb_nalus, FrameTrim, HevcDepacketizer, ReportBlock,
-    RtpPacket,
-};
+use idevice::core_device::{build_keyframe_request, is_rtcp, HevcDepacketizer, ReportBlock, RtpPacket};
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::lockdown::LockdownClient;
-use idevice::provider::{PairingFile, UsbmuxdProvider};
+use idevice::pairing_file::PairingFile;
+use idevice::provider::UsbmuxdProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr};
-use idevice::Idevice;
+use idevice::{Idevice, IdeviceService as _};
 
 use crate::link::{runtime, usbmux};
 use crate::mirror::{extend_seq, Picker};
+use crate::video_compat::{
+    build_hvcc_record, build_rtcp_rr_sdes_remb, hevc_codec_string_from_sps,
+    parse_hevc_sps_dimensions_and_trim, parse_rtcp_sender_report, split_annexb_nalus, FrameTrim,
+};
 
 const RECEIVER_VIDEO_PORT: u16 = 50001;
 const XPC_WRAPPER_MAGIC: u32 = 0x29B0_0B92;
@@ -104,11 +104,10 @@ fn new_random_uuid_bytes_and_str() -> ([u8; 16], String) {
 }
 
 /// Generates a cryptographically fresh non-zero per-session SSRC (`session_id`)
-/// using Windows CNG (`BCryptGenRandom`) mixed with monotonic entropy.
+/// using platform CSPRNG (`BCryptGenRandom` on Windows, `getrandom` on Unix) mixed with monotonic entropy.
 pub fn generate_random_session_id() -> u32 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let mut rng_bytes = [0u8; 4];
-    #[cfg(windows)]
     let _ = crate::win_cng::fill_random(&mut rng_bytes);
     let cng_val = u32::from_ne_bytes(rng_bytes);
     let nanos = std::time::SystemTime::now()
@@ -969,6 +968,168 @@ fn wsapoll_fn() -> Option<FnWsaPoll> {
 
 /// Event-driven WinSock2 `WSAPoll` wait (`< 0.1 ms` wakeup on Wi-Fi TCP arrival) with safe `sleep(1ms)`
 /// fallback for USB adapters or poll errors.
+#[cfg(target_os = "linux")]
+struct TunnelWakeFd {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl TunnelWakeFd {
+    fn new() -> Option<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd >= 0 {
+            Some(Self { fd })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn notify(&self) {
+        let val: u64 = 1;
+        unsafe {
+            let _ = libc::write(self.fd, (&val as *const u64).cast::<libc::c_void>(), 8);
+        }
+    }
+
+    #[inline]
+    fn drain(&self) {
+        let mut buf: u64 = 0;
+        unsafe {
+            let _ = libc::read(self.fd, (&mut buf as *mut u64).cast::<libc::c_void>(), 8);
+        }
+    }
+
+    #[inline]
+    fn raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TunnelWakeFd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct TunnelWakeFd;
+
+#[cfg(not(target_os = "linux"))]
+impl TunnelWakeFd {
+    fn new() -> Option<Self> {
+        None
+    }
+    #[inline]
+    fn notify(&self) {}
+    #[inline]
+    fn drain(&self) {}
+}
+
+#[derive(Clone)]
+struct WakeTx {
+    tx: mpsc::Sender<Vec<u8>>,
+    wake: Option<Arc<TunnelWakeFd>>,
+}
+
+impl WakeTx {
+    #[inline]
+    fn new(tx: mpsc::Sender<Vec<u8>>, wake: Option<Arc<TunnelWakeFd>>) -> Self {
+        Self { tx, wake }
+    }
+
+    #[inline]
+    fn send(&self, pkt: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
+        let res = self.tx.send(pkt);
+        if res.is_ok() {
+            if let Some(ref w) = self.wake {
+                w.notify();
+            }
+        }
+        res
+    }
+
+    #[inline]
+    fn notify(&self) {
+        if let Some(ref w) = self.wake {
+            w.notify();
+        }
+    }
+}
+
+impl From<mpsc::Sender<Vec<u8>>> for WakeTx {
+    fn from(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self { tx, wake: None }
+    }
+}
+
+fn wait_tunnel_socket_or_wake_ready(
+    raw_sock: Option<usize>,
+    need_write: bool,
+    wake: Option<&TunnelWakeFd>,
+    timeout_ms: i32,
+) -> (i32, i16) {
+    #[cfg(target_os = "linux")]
+    {
+        let sock_fd = raw_sock.and_then(|fd| i32::try_from(fd).ok());
+        if sock_fd.is_some() || wake.is_some() {
+            let mut pfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 2];
+            let mut count = 0usize;
+            if let Some(fd) = sock_fd {
+                pfds[count] = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN | if need_write { libc::POLLOUT } else { 0 },
+                    revents: 0,
+                };
+                count += 1;
+            }
+            if let Some(w) = wake {
+                pfds[count] = libc::pollfd {
+                    fd: w.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                count += 1;
+            }
+            let effective_timeout = if sock_fd.is_some() && wake.is_some() {
+                timeout_ms.max(50)
+            } else {
+                timeout_ms.max(1)
+            };
+            let res = unsafe { libc::poll(pfds.as_mut_ptr(), count as libc::nfds_t, effective_timeout) };
+            let mut revents = 0i16;
+            if sock_fd.is_some() && count > 0 {
+                let r = pfds[0].revents;
+                if r & (libc::POLLIN | libc::POLLPRI) != 0 {
+                    revents |= WSAPOLL_RDNORM;
+                }
+                if r & libc::POLLOUT != 0 {
+                    revents |= WSAPOLL_WRNORM;
+                }
+                if r & libc::POLLERR != 0 {
+                    revents |= WSAPOLL_ERR;
+                }
+                if r & libc::POLLHUP != 0 {
+                    revents |= WSAPOLL_HUP;
+                }
+                if r & libc::POLLNVAL != 0 {
+                    revents |= WSAPOLL_NVAL;
+                }
+            }
+            return (res, revents);
+        }
+    }
+    let _ = wake;
+    wait_tunnel_socket_ready_or_timeout(raw_sock, need_write, timeout_ms)
+}
+
 pub(crate) fn wait_tunnel_socket_ready_or_timeout(
     raw_sock: Option<usize>,
     need_write: bool,
@@ -996,6 +1157,35 @@ pub(crate) fn wait_tunnel_socket_ready_or_timeout(
             std::thread::sleep(Duration::from_millis(1));
         }
         return (res, pfd.revents);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = raw_sock {
+        let Ok(fd) = i32::try_from(fd) else {
+            return (-1, WSAPOLL_NVAL);
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | if need_write { libc::POLLOUT } else { 0 },
+            revents: 0,
+        };
+        let res = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(1)) };
+        let mut revents = 0;
+        if pfd.revents & (libc::POLLIN | libc::POLLPRI) != 0 {
+            revents |= WSAPOLL_RDNORM;
+        }
+        if pfd.revents & libc::POLLOUT != 0 {
+            revents |= WSAPOLL_WRNORM;
+        }
+        if pfd.revents & libc::POLLERR != 0 {
+            revents |= WSAPOLL_ERR;
+        }
+        if pfd.revents & libc::POLLHUP != 0 {
+            revents |= WSAPOLL_HUP;
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            revents |= WSAPOLL_NVAL;
+        }
+        return (res, revents);
     }
     std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
     (0, 0)
@@ -1037,7 +1227,7 @@ struct CdTunnelRouter {
     src_str: String,
     dst_str: String,
     rsd_port: u16,
-    tx_pkt: mpsc::Sender<Vec<u8>>,
+    tx_pkt: WakeTx,
     tx_flush_req: Arc<AtomicU64>,
     tx_flush_ack: Arc<AtomicU64>,
     tcp_routes: TcpRoutes,
@@ -1049,6 +1239,7 @@ struct CdTunnelRouter {
 impl Drop for CdTunnelRouter {
     fn drop(&mut self) {
         self.stop_pump.store(true, Ordering::SeqCst);
+        self.tx_pkt.notify();
         let drained: Vec<TcpRouteEntry> = self
             .tcp_routes
             .lock()
@@ -1071,6 +1262,7 @@ impl CdTunnelRouter {
 
     async fn flush_tx(&self) {
         let ticket = self.tx_flush_req.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tx_pkt.notify();
         let deadline = Instant::now() + Duration::from_millis(80);
         while self.tx_flush_ack.load(Ordering::Acquire) < ticket {
             if self.stop_pump.load(Ordering::Relaxed) || Instant::now() >= deadline {
@@ -1099,7 +1291,10 @@ impl CdTunnelRouter {
     ) -> (Arc<Self>, mpsc::Receiver<(u16, u16, Vec<u8>)>) {
         let src_bytes = src_ip.octets();
         let dst_bytes = dst_ip.octets();
-        let (tx_pkt, rx_pkt) = mpsc::channel::<Vec<u8>>();
+        let (tx_raw, rx_pkt) = mpsc::channel::<Vec<u8>>();
+        let wake_fd = TunnelWakeFd::new().map(Arc::new);
+        let wake_io = wake_fd.clone();
+        let tx_pkt = WakeTx::new(tx_raw, wake_fd);
         let tx_flush_req = Arc::new(AtomicU64::new(0));
         let tx_flush_ack = Arc::new(AtomicU64::new(0));
         let tx_flush_req_io = tx_flush_req.clone();
@@ -1123,7 +1318,6 @@ impl CdTunnelRouter {
                         }
                     }
                 };
-                let _ = stream.set_stream_nonblocking(true);
                 let waker = noop_waker();
                 let mut cx = Context::from_waker(&waker);
                 let mut rx_acc: Vec<u8> = Vec::with_capacity(131072);
@@ -1135,6 +1329,9 @@ impl CdTunnelRouter {
                 let mut consecutive_poll_err_wake: u8 = 0;
 
                 'pump: while !stop_io.load(Ordering::Relaxed) {
+                    if let Some(ref w) = wake_io {
+                        w.drain();
+                    }
                     let flush_req_snap = tx_flush_req_io.load(Ordering::Acquire);
                     loop {
                         match rx_pkt.try_recv() {
@@ -1343,10 +1540,11 @@ impl CdTunnelRouter {
                         && !tx_did_work
                         && (tx_idle_or_blocked || flush_pending)
                     {
-                        let (poll_res, revents) = wait_tunnel_socket_ready_or_timeout(
+                        let (poll_res, revents) = wait_tunnel_socket_or_wake_ready(
                             raw_data_socket,
                             tx_blocked || flush_pending,
-                            1,
+                            wake_io.as_deref(),
+                            50,
                         );
                         if poll_res > 0
                             && (revents & (WSAPOLL_ERR | WSAPOLL_HUP | WSAPOLL_NVAL)) != 0
@@ -1538,7 +1736,7 @@ struct CdTcpConn {
     rto: Duration,
     zwp_last_at: Option<Instant>,
     zwp_probes: u8,
-    tx_pkt: mpsc::Sender<Vec<u8>>,
+    tx_pkt: WakeTx,
     tx_flush_barrier: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     seg_rx: mpsc::Receiver<TcpSeg>,
     rx_buf: Vec<u8>,
@@ -1847,6 +2045,7 @@ impl CdTcpConn {
     async fn flush(&mut self) {
         if let Some((ref req, ref ack)) = self.tx_flush_barrier {
             let ticket = req.fetch_add(1, Ordering::SeqCst) + 1;
+            self.tx_pkt.notify();
             let deadline = Instant::now() + Duration::from_millis(80);
             while ack.load(Ordering::Acquire) < ticket && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2056,7 +2255,7 @@ impl tokio::io::AsyncRead for CdTcpRw {
             let _ = guard.check_retransmit_or_zwp(Instant::now(), false)?;
         }
         if !guard.rx_buf.is_empty() {
-            let n = guard.rx_buf.len().min(buf.unfilled_mut().len());
+            let n = guard.rx_buf.len().min(buf.remaining());
             buf.put_slice(&guard.rx_buf[..n]);
             guard.rx_buf.drain(..n);
             return Poll::Ready(Ok(()));
@@ -2081,7 +2280,7 @@ impl tokio::io::AsyncRead for CdTcpRw {
             if let Ok(mut wslot) = guard.read_waker.lock() {
                 *wslot = None;
             }
-            let n = guard.rx_buf.len().min(buf.unfilled_mut().len());
+            let n = guard.rx_buf.len().min(buf.remaining());
             buf.put_slice(&guard.rx_buf[..n]);
             guard.rx_buf.drain(..n);
             return Poll::Ready(Ok(()));
@@ -2201,6 +2400,12 @@ struct CdTunnelRsdProvider {
     router: Arc<CdTunnelRouter>,
 }
 
+impl std::fmt::Debug for CdTunnelRsdProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdTunnelRsdProvider").finish_non_exhaustive()
+    }
+}
+
 impl idevice::provider::RsdProvider for CdTunnelRsdProvider {
     async fn connect_to_service_port(
         &mut self,
@@ -2210,7 +2415,7 @@ impl idevice::provider::RsdProvider for CdTunnelRsdProvider {
             .router
             .connect_tcp(port)
             .await
-            .map_err(|e| idevice::IdeviceError::Io(std::io::Error::other(e)))?;
+            .map_err(|e| idevice::IdeviceError::Socket(std::io::Error::other(e)))?;
         Ok(Box::new(CdTcpRw::new(conn)))
     }
 }
@@ -2262,6 +2467,7 @@ fn rsd_handshake_from_peer_info(peer_info: &XpcVal) -> idevice::rsd::RsdHandshak
     idevice::rsd::RsdHandshake {
         services,
         protocol_version: 7,
+        properties: HashMap::new(),
         uuid,
     }
 }
@@ -2745,7 +2951,7 @@ pub fn process_rtp_video_packet_guarded(
         // Silent drain-only: NEVER depacketize, NEVER update CodecHeader, NEVER push video frames!
         return false;
     }
-    depack.push_rtp(seq, ts, payload);
+    depack.push(seq, ts, payload);
     let chunk = depack.take_output();
     if !chunk.is_empty() {
         au.extend_from_slice(&chunk);
@@ -2754,9 +2960,9 @@ pub fn process_rtp_video_packet_guarded(
         let complete_au = std::mem::take(au);
         if !*codec_ready {
             if let (Some(vps), Some(sps), Some(pps)) = (
-                depack.vps.as_deref(),
-                depack.sps.as_deref(),
-                depack.pps.as_deref(),
+                depack.vps(),
+                depack.sps(),
+                depack.pps(),
             ) {
                 let codec_str = hevc_codec_string_from_sps(sps)
                     .unwrap_or_else(|| "hev1.1.6.L150.B0".to_string());
@@ -3206,6 +3412,19 @@ pub fn enqueue_physical_hid_command(cmd: PhysicalHidCommand) -> bool {
     }
 }
 
+/// Non-blocking enqueue for interactive UI pointer/scroll/keyboard events so the GTK main thread
+/// never stalls on XPC/USB/Wi-Fi write ACKs and back-to-back moves coalesce cleanly in the HID worker.
+pub fn enqueue_physical_hid_command_nonblocking(cmd: PhysicalHidCommand) -> bool {
+    let Ok(guard) = hid_tx_slot().lock() else {
+        return false;
+    };
+    let Some(tx) = guard.as_ref().cloned() else {
+        return false;
+    };
+    drop(guard);
+    tx.send(PhysicalHidEnvelope { cmd, ack: None }).is_ok()
+}
+
 struct HidSlotGuard;
 impl Drop for HidSlotGuard {
     fn drop(&mut self) {
@@ -3499,7 +3718,12 @@ fn spawn_physical_hid_worker(
                     let mut env = if let Some(next_env) = pending_next.take() {
                         next_env
                     } else {
-                        match rx.recv_timeout(Duration::from_millis(20)) {
+                        let idle_poll_ms = if last_real_hid_at.elapsed() >= Duration::from_secs(2) {
+                            150
+                        } else {
+                            20
+                        };
+                        match rx.recv_timeout(Duration::from_millis(idle_poll_ms)) {
                             Ok(env) => env,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 drain_both(
@@ -4292,12 +4516,7 @@ async fn run_physical_usb_display_async_ex(
         .server_address
         .parse()
         .map_err(|_| format!("invalid server IPv6: {}", info.server_address))?;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("CDTunnel adapter failed: {e}"))?;
-    let raw_tunnel = adapter
-        .take_tunnel_stream()
-        .ok_or_else(|| "CDTunnel stream missing".to_string())?;
+    let raw_tunnel = proxy.into_tunnel().into_inner();
 
     run_physical_tunnel_display_async(
         raw_tunnel,
@@ -4333,7 +4552,7 @@ async fn run_physical_wifi_lockdown_proxy(
     crate::wifi::configure_low_latency_tokio_tcp(&stream);
 
     let mut lockdown = LockdownClient::new(Idevice::new(Box::new(stream), "iphone-link"));
-    let pairing_opt = PairingFile::load_from_lockdown_dir(udid);
+    let pairing_opt = crate::load_lockdown_pairing_file(udid);
     if let Some(ref pf) = pairing_opt {
         lockdown
             .start_session(pf)
@@ -4362,16 +4581,26 @@ async fn run_physical_wifi_lockdown_proxy(
         use std::os::windows::io::AsRawSocket;
         Some(svc_tcp.as_raw_socket() as usize)
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let raw_sock = {
+        use std::os::fd::AsRawFd;
+        Some(svc_tcp.as_raw_fd() as usize)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let raw_sock: Option<usize> = None;
 
     let svc_rw: Box<dyn idevice::ReadWrite> = if ssl {
         let pf = pairing_opt.ok_or_else(|| {
             "PairingFile Lockdown untuk iPhone tidak ditemukan. Hubungkan USB sekali lalu ketuk Trust.".to_string()
         })?;
-        idevice::tls::upgrade_client_tls(Box::new(svc_tcp), &pf)
+        let mut service = Idevice::new(Box::new(svc_tcp), "Device");
+        service
+            .start_session(&pf, false)
             .await
-            .map_err(|e| format!("TLS CoreDeviceProxy Wi-Fi gagal: {e}"))?
+            .map_err(|e| format!("TLS CoreDeviceProxy Wi-Fi gagal: {e}"))?;
+        service
+            .get_socket()
+            .ok_or_else(|| "TLS CoreDeviceProxy Wi-Fi socket missing".to_string())?
     } else {
         Box::new(svc_tcp)
     };
@@ -4388,12 +4617,7 @@ async fn run_physical_wifi_lockdown_proxy(
         .server_address
         .parse()
         .map_err(|_| format!("invalid server IPv6: {}", info.server_address))?;
-    let mut adapter = proxy
-        .create_software_tunnel()
-        .map_err(|e| format!("CDTunnel adapter Wi-Fi failed: {e}"))?;
-    let raw_tunnel = adapter
-        .take_tunnel_stream()
-        .ok_or_else(|| "CDTunnel stream Wi-Fi missing".to_string())?;
+    let raw_tunnel = proxy.into_tunnel().into_inner();
     Ok((raw_tunnel, src_ip, dst_ip, info.server_rsd_port, raw_sock))
 }
 
@@ -5020,7 +5244,7 @@ async fn run_physical_tunnel_display_async(
                             fu_in_progress = false;
                         }
                     }
-                    depack.push_rtp(seq, ts, &payload);
+                    depack.push(seq, ts, &payload);
                     let chunk = depack.take_output();
                     if !chunk.is_empty() {
                         au.extend_from_slice(&chunk);
@@ -5033,10 +5257,10 @@ async fn run_physical_tunnel_display_async(
                     }
                     if marker && !au.is_empty() {
                         let complete_au = std::mem::take(&mut au);
-                        let sps_changed = depack.sps.as_deref() != last_applied_sps.as_deref();
+                        let sps_changed = depack.sps() != last_applied_sps.as_deref();
                         if !codec_ready || sps_changed {
                             if let (Some(vps), Some(sps), Some(pps)) =
-                                (depack.vps.as_deref(), depack.sps.as_deref(), depack.pps.as_deref())
+                                (depack.vps(), depack.sps(), depack.pps())
                             {
                                 let codec_str = hevc_codec_string_from_sps(sps)
                                     .unwrap_or_else(|| "hev1.1.6.L150.B0".to_string());
@@ -6171,7 +6395,7 @@ mod tests {
             rto: Duration::from_millis(250),
             zwp_last_at: None,
             zwp_probes: 0,
-            tx_pkt,
+            tx_pkt: tx_pkt.into(),
             tx_flush_barrier: None,
             seg_rx,
             rx_buf: Vec::new(),
@@ -6690,16 +6914,21 @@ mod tests {
     }
 
     #[test]
-    fn test_tahap281_cdtunnel_wsapoll_wakeup_and_tx_coalescing() {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn test_tahap281_cdtunnel_socket_poll_wakeup_and_tx_coalescing() {
         use std::io::Write;
         use std::net::TcpListener;
+        #[cfg(target_os = "linux")]
+        use std::os::fd::AsRawFd;
+        #[cfg(windows)]
         use std::os::windows::io::AsRawSocket;
 
-        // 1. Verify WsaPollFd ABI layout & RAII 1 ms timer resolution guard
+        // 1. Verify the Windows poll ABI and acquire its timer-resolution guard where available.
+        #[cfg(windows)]
         assert_eq!(std::mem::size_of::<WsaPollFd>(), 16);
         let _timer_guard = TunnelTimerPeriod1msGuard::acquire_1ms();
 
-        // 2. Real TCP loopback WSAPoll idle timeout & < 2 ms packet arrival wakeup
+        // 2. Real TCP loopback poll idle timeout and packet-arrival wakeup.
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let addr = listener.local_addr().unwrap();
         let cli = std::net::TcpStream::connect(addr).expect("connect");
@@ -6707,13 +6936,16 @@ mod tests {
         let _ = cli.set_nodelay(true);
         let _ = srv.set_nodelay(true);
         let _ = cli.set_nonblocking(true);
+        #[cfg(windows)]
         let raw_fd = cli.as_raw_socket() as usize;
+        #[cfg(target_os = "linux")]
+        let raw_fd = cli.as_raw_fd() as usize;
 
-        // Idle timeout should return 0 without error
+        // Idle timeout should return 0 without error.
         let (idle_res, _) = wait_tunnel_socket_ready_or_timeout(Some(raw_fd), false, 2);
-        assert_eq!(idle_res, 0, "idle WSAPoll must time out cleanly returning 0");
+        assert_eq!(idle_res, 0, "socket poll must time out cleanly returning 0");
 
-        // Trigger delayed loopback write and measure WSAPoll wakeup latency (3 trials -> best < 2.0 ms)
+        // Trigger delayed loopback writes and measure the best wakeup over three trials.
         let mut min_wakeup_us = f64::MAX;
         let mut drain_buf = [0u8; 256];
         for trial in 0..3u8 {
@@ -6731,7 +6963,10 @@ mod tests {
             let (res, revents) = wait_tunnel_socket_ready_or_timeout(Some(raw_fd), false, 500);
             let woken_at = Instant::now();
             let _ = jh.join();
-            assert!(res > 0 && (revents & WSAPOLL_RDNORM) != 0, "trial {trial}: expected POLLRDNORM");
+            assert!(
+                res > 0 && (revents & WSAPOLL_RDNORM) != 0,
+                "trial {trial}: expected readable socket"
+            );
             let sent_ts = sent_at.lock().unwrap().expect("sent timestamp");
             let us = woken_at.saturating_duration_since(sent_ts).as_secs_f64() * 1_000_000.0;
             if us < min_wakeup_us {
@@ -6740,10 +6975,17 @@ mod tests {
             use std::io::Read;
             let _ = (&cli).read(&mut drain_buf);
         }
-        eprintln!("TAHAP281_WSAPOLL_MIN_WAKEUP_US={:.1}", min_wakeup_us);
+        eprintln!("TAHAP281_SOCKET_POLL_MIN_WAKEUP_US={:.1}", min_wakeup_us);
+        #[cfg(windows)]
         assert!(
             min_wakeup_us < 2000.0,
             "Expected WSAPoll sub-2ms wakeup (<2000 us), got {:.1} us",
+            min_wakeup_us
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            min_wakeup_us < 10_000.0,
+            "Expected Linux poll wakeup under 10ms, got {:.1} us",
             min_wakeup_us
         );
 
@@ -6812,7 +7054,7 @@ mod tests {
             rto: Duration::from_millis(250),
             zwp_last_at: None,
             zwp_probes: 0,
-            tx_pkt,
+            tx_pkt: tx_pkt.into(),
             tx_flush_barrier: None,
             seg_rx,
             rx_buf: Vec::new(),
@@ -6880,7 +7122,7 @@ mod tests {
             rto: Duration::from_millis(250),
             zwp_last_at: None,
             zwp_probes: 0,
-            tx_pkt,
+            tx_pkt: tx_pkt.into(),
             tx_flush_barrier: None,
             seg_rx,
             rx_buf: Vec::new(),
@@ -6995,7 +7237,7 @@ mod tests {
             rto: Duration::from_millis(120),
             zwp_last_at: None,
             zwp_probes: 0,
-            tx_pkt,
+            tx_pkt: tx_pkt.into(),
             tx_flush_barrier: None,
             seg_rx,
             rx_buf: Vec::new(),

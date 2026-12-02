@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=iPhone Link
+Comment=Connect your iPhone to GNOME
+Exec=iphone-link
+Icon=io.github.kelvindaniyar.iphone-link
+Terminal=false
+Categories=Utility;
+StartupWMClass=io.github.kelvindaniyar.iphone-link

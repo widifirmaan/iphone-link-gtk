@@ -119,7 +119,7 @@ use crate::window_dwm::{
 
 use iphone_link_apple::amfi::{resolve_developer_mode_for_diagnostics, unlock_developer_mode_menu};
 use iphone_link_apple::hid::{
-    clear_stored_pin, commit_and_reset_current_typed_line, dpapi_decrypt_pin_b64,
+    clear_stored_pin, clear_stored_pin_checked, commit_and_reset_current_typed_line, dpapi_decrypt_pin_b64,
     dpapi_encrypt_pin_b64, generate_ios_shortcut_steps, generate_key_steps_for_text,
     generate_onscreen_keyboard_toggle_events, get_active_rotation_deg, get_typed_lines_buffer,
     is_stealth_dim_active, load_decrypted_pin, lock_iphone_screen_with_hold, pinch_zoom_frames,
@@ -6035,6 +6035,19 @@ impl HttpResponse {
         }
     }
 
+    pub fn error_json(status_code: u16, status_text: &'static str, message: &str) -> Self {
+        Self {
+            status_code,
+            status_text,
+            content_type: "application/json; charset=utf-8",
+            body: format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                escape_json_str(message)
+            )
+            .into_bytes(),
+        }
+    }
+
     pub fn ok_html(html: &str) -> Self {
         Self {
             status_code: 200,
@@ -6281,14 +6294,15 @@ fn sanitize_pin_digits(raw: &str) -> String {
 }
 
 /// Encrypts Auto-Unlock PIN with per-user Windows DPAPI (`CryptProtectData`) for safe disk storage.
-pub fn protect_pin_for_disk(pin: &str) -> String {
+pub fn protect_pin_for_disk(pin: &str) -> Result<String, String> {
     let clean = sanitize_pin_digits(pin);
     if clean.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     match dpapi_encrypt_pin_b64(&clean) {
-        Ok(b64) if !b64.is_empty() => format!("{DPAPI_PIN_PREFIX}{b64}"),
-        _ => String::new(),
+        Ok(b64) if !b64.is_empty() => Ok(format!("{DPAPI_PIN_PREFIX}{b64}")),
+        Ok(_) => Err("PIN encryption returned an empty value".to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -6577,7 +6591,7 @@ pub fn save_user_settings_to_path_with_folder_id(
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir)?;
     }
-    let protected_pin = protect_pin_for_disk(unlock_pin);
+    let protected_pin = protect_pin_for_disk(unlock_pin).map_err(std::io::Error::other)?;
     let json = format_user_settings_json(st, folder_id, true, &protected_pin);
     let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
     {
@@ -6607,19 +6621,33 @@ pub fn save_user_settings_to_path(path: &Path, st: &AppState, unlock_pin: &str) 
 }
 
 fn save_user_settings_to_disk(st: &AppState) {
+    if let Err(error) = save_user_settings_to_disk_checked(st) {
+        tracing::warn!("Failed to save user settings: {error}");
+    }
+}
+
+fn save_user_settings_to_disk_checked(st: &AppState) -> Result<(), String> {
     if is_test_loopback_only_env_server() {
-        return;
+        return Ok(());
     }
     let pin = SAVED_UNLOCK_PIN
         .lock()
         .map(|g| sanitize_pin_digits(&g))
-        .unwrap_or_default();
+        .map_err(|_| "Saved PIN state is poisoned".to_string())?;
     let folder_id = get_deterministic_folder_instance_id();
     let target = user_settings_file_path();
-    if save_user_settings_to_path_with_folder_id(&target, st, &pin, &folder_id).is_err() {
-        if let Some(fallback) = localappdata_settings_file_path() {
-            if fallback != target {
-                let _ = save_user_settings_to_path_with_folder_id(&fallback, st, &pin, &folder_id);
+    match save_user_settings_to_path_with_folder_id(&target, st, &pin, &folder_id) {
+        Ok(()) => Ok(()),
+        Err(primary_error) => {
+            if let Some(fallback) = localappdata_settings_file_path().filter(|p| p != &target) {
+                save_user_settings_to_path_with_folder_id(&fallback, st, &pin, &folder_id)
+                    .map_err(|fallback_error| {
+                        format!(
+                            "Primary settings save failed ({primary_error}); fallback save failed ({fallback_error})"
+                        )
+                    })
+            } else {
+                Err(format!("Settings save failed: {primary_error}"))
             }
         }
     }
@@ -6928,23 +6956,26 @@ pub fn save_unlock_pin_sync(state: &Arc<Mutex<AppState>>, pin: &str) -> Result<S
         return Err("PIN harus 4-8 digit".to_string());
     }
     store_encrypted_pin(&digits)?;
-    if let Ok(mut g) = SAVED_UNLOCK_PIN.lock() {
-        *g = digits.clone();
-    }
-    if let Ok(st) = state.lock() {
-        save_user_settings_to_disk(&st);
-    }
+    *SAVED_UNLOCK_PIN
+        .lock()
+        .map_err(|_| "Saved PIN state is poisoned".to_string())? = digits.clone();
+    let st = state
+        .lock()
+        .map_err(|_| "Application settings state is poisoned".to_string())?;
+    save_user_settings_to_disk_checked(&st)?;
     Ok(digits)
 }
 
 pub fn clear_unlock_pin_sync(state: &Arc<Mutex<AppState>>) -> Result<(), String> {
-    clear_stored_pin();
-    if let Ok(mut g) = SAVED_UNLOCK_PIN.lock() {
-        g.clear();
-    }
-    if let Ok(st) = state.lock() {
-        save_user_settings_to_disk(&st);
-    }
+    clear_stored_pin_checked()?;
+    SAVED_UNLOCK_PIN
+        .lock()
+        .map_err(|_| "Saved PIN state is poisoned".to_string())?
+        .clear();
+    let st = state
+        .lock()
+        .map_err(|_| "Application settings state is poisoned".to_string())?;
+    save_user_settings_to_disk_checked(&st)?;
     Ok(())
 }
 
@@ -10883,16 +10914,29 @@ pub fn handle_request(req: &HttpRequest, state: &Arc<Mutex<AppState>>, web_dir: 
                     .unwrap_or_default();
                 let clean_pin = sanitize_pin_digits(&raw_pin);
                 if clean_pin.is_empty() {
-                    clear_stored_pin();
-                } else {
-                    let _ = store_encrypted_pin(&clean_pin);
+                    if let Err(error) = clear_stored_pin_checked() {
+                        return HttpResponse::error_json(503, "Service Unavailable", &error);
+                    }
+                } else if let Err(error) = store_encrypted_pin(&clean_pin) {
+                    return HttpResponse::error_json(503, "Service Unavailable", &error);
                 }
-                if let Ok(mut g) = SAVED_UNLOCK_PIN.lock() {
-                    *g = clean_pin;
-                }
+                let mut saved_pin_state = match SAVED_UNLOCK_PIN.lock() {
+                    Ok(state) => state,
+                    Err(_) => {
+                        return HttpResponse::error_json(
+                            500,
+                            "Internal Server Error",
+                            "Saved PIN state is poisoned",
+                        );
+                    }
+                };
+                *saved_pin_state = clean_pin;
+                drop(saved_pin_state);
             }
 
-            save_user_settings_to_disk(&st);
+            if let Err(error) = save_user_settings_to_disk_checked(&st) {
+                return HttpResponse::error_json(500, "Internal Server Error", &error);
+            }
             let settings_obj = build_settings_json(&st);
             return HttpResponse::ok_json(&format!(r#"{{"ok":true,"status":"ok","saved":true,"settings":{}}}"#, settings_obj));
         } else {

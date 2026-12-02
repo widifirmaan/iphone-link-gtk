@@ -1,25 +1,50 @@
-//! AAC-ELD audio decoder FFI bindings for zlaac.dll, Zero Double Audio controller, and WASAPI jitter buffer.
+//! AAC-ELD decoding, Zero Double Audio controller, and native PCM output.
 
 pub mod aac_decoder;
 pub mod jitter_buffer;
+#[cfg(target_os = "linux")]
+#[path = "linux_audio_output.rs"]
+pub mod wasapi_output;
+#[cfg(target_os = "linux")]
+mod linux_a2dp;
+#[cfg(not(target_os = "linux"))]
 pub mod wasapi_output;
 
+#[cfg(target_os = "linux")]
+pub use aac_decoder::BuiltinAacDecoder;
 pub use aac_decoder::{AacEldDecoder, SharedAacDecoder};
 pub use jitter_buffer::AdaptiveAudioBuffer;
+#[cfg(target_os = "linux")]
+pub use wasapi_output::StereoPcmResampler;
 pub use wasapi_output::{
     probe_wasapi_and_mmcss, probe_wasapi_shared_engine, MmcssProbeResult, NativeWasapiRenderer,
     WasapiProbeReport, WasapiStreamConfig,
 };
 
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
     fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+}
+
+#[cfg(unix)]
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlerror() -> *const i8;
 }
 
 pub type ZlAacOpen = unsafe extern "C" fn(*const u8, i32, i32, i32, i32) -> *mut c_void;
@@ -44,6 +69,7 @@ pub fn patch_aac_eld_cookie(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Convert Path to null-terminated UTF-16 wide string for Win32 API.
+#[cfg(windows)]
 fn to_wide(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()
@@ -51,7 +77,17 @@ fn to_wide(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Native dynamic loader and wrapper for zlaac.dll.
+#[cfg(windows)]
+fn load_symbol(module: *mut c_void, name: &'static [u8]) -> *const c_void {
+    unsafe { GetProcAddress(module, name.as_ptr()) }
+}
+
+#[cfg(unix)]
+fn load_symbol(module: *mut c_void, name: &'static [u8]) -> *const c_void {
+    unsafe { dlsym(module, name.as_ptr().cast()) }
+}
+
+/// Native dynamic loader and wrapper for the AAC-ELD decoder ABI.
 pub struct ZlAacLib {
     h_module: *mut c_void,
     pub open: ZlAacOpen,
@@ -66,23 +102,57 @@ unsafe impl Sync for ZlAacLib {}
 impl ZlAacLib {
     pub fn load(dll_path: &Path) -> Result<Self, String> {
         if !dll_path.exists() {
-            return Err(format!("zlaac.dll not found at: {}", dll_path.display()));
+            return Err(format!(
+                "AAC-ELD decoder library not found at: {}",
+                dll_path.display()
+            ));
         }
-        let wide = to_wide(dll_path);
-        let h_module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        #[cfg(windows)]
+        let h_module = {
+            let wide = to_wide(dll_path);
+            unsafe { LoadLibraryW(wide.as_ptr()) }
+        };
+        #[cfg(unix)]
+        let h_module = {
+            let path = std::ffi::CString::new(dll_path.as_os_str().as_bytes())
+                .map_err(|e| format!("invalid decoder library path: {e}"))?;
+            unsafe { dlopen(path.as_ptr(), 2) }
+        };
         if h_module.is_null() {
-            return Err(format!("Failed to load library: {}", dll_path.display()));
+            #[cfg(unix)]
+            let detail = unsafe {
+                let error = dlerror();
+                if error.is_null() {
+                    "unknown dynamic loader error".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(error)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            #[cfg(windows)]
+            let detail = "Windows loader failed to load the library".to_string();
+            return Err(format!(
+                "Failed to load AAC-ELD decoder library {}: {detail}",
+                dll_path.display(),
+            ));
         }
 
         unsafe {
-            let open_ptr = GetProcAddress(h_module, b"zl_aac_open\0".as_ptr());
-            let decode_ptr = GetProcAddress(h_module, b"zl_aac_decode\0".as_ptr());
-            let close_ptr = GetProcAddress(h_module, b"zl_aac_close\0".as_ptr());
-            let ver_ptr = GetProcAddress(h_module, b"zl_aac_avcodec_version\0".as_ptr());
+            let open_ptr = load_symbol(h_module, b"zl_aac_open\0");
+            let decode_ptr = load_symbol(h_module, b"zl_aac_decode\0");
+            let close_ptr = load_symbol(h_module, b"zl_aac_close\0");
+            let ver_ptr = load_symbol(h_module, b"zl_aac_avcodec_version\0");
 
             if open_ptr.is_null() || decode_ptr.is_null() || close_ptr.is_null() || ver_ptr.is_null() {
+                #[cfg(windows)]
                 FreeLibrary(h_module);
-                return Err("Failed to resolve one or more zlaac.dll export symbols".to_string());
+                #[cfg(unix)]
+                dlclose(h_module);
+                return Err(
+                    "AAC-ELD decoder library is missing one or more required export symbols"
+                        .to_string(),
+                );
             }
 
             Ok(Self {
@@ -100,7 +170,10 @@ impl Drop for ZlAacLib {
     fn drop(&mut self) {
         if !self.h_module.is_null() {
             unsafe {
+                #[cfg(windows)]
                 FreeLibrary(self.h_module);
+                #[cfg(unix)]
+                dlclose(self.h_module);
             }
             self.h_module = std::ptr::null_mut();
         }
@@ -183,35 +256,49 @@ impl Default for WasapiAudioConfig {
     }
 }
 
-/// Unified Native Rust Audio Pipeline:
-/// `AacEldDecoder` (`zlaac.dll` FFI) -> `AdaptiveAudioBuffer` -> `NativeWasapiRenderer` (`WASAPI Shared`).
+/// Unified native audio pipeline:
+/// AAC-ELD decoder -> `AdaptiveAudioBuffer` -> platform PCM renderer.
 pub struct NativeRustAudioPipeline {
     decoder: Option<AacEldDecoder>,
     pub jitter_buffer: AdaptiveAudioBuffer,
     pub renderer: NativeWasapiRenderer,
+    #[cfg(target_os = "linux")]
+    output_resampler: Option<StereoPcmResampler>,
     packets_decoded: u64,
     frames_rendered: u64,
 }
 
 impl NativeRustAudioPipeline {
-    /// Constructs a unified pipeline with optional `zlaac.dll` path (for real AAC-ELD decode)
-    /// and an active WASAPI Shared-Mode renderer.
+    /// Constructs a unified pipeline and opens the platform's default PCM output.
+    /// Linux uses the built-in pure-Rust AAC decoder; other platforms use `zlaac_dll_path`.
     pub fn new(
         zlaac_dll_path: Option<&Path>,
         preset: AudioBufferPreset,
         sample_rate: u32,
         channels: u16,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let decoder = {
+            let _ = zlaac_dll_path;
+            Some(AacEldDecoder::new_builtin(sample_rate, channels)?)
+        };
+        #[cfg(not(target_os = "linux"))]
         let decoder = match zlaac_dll_path {
             Some(p) if p.exists() => Some(AacEldDecoder::new(p, sample_rate, channels)?),
             _ => None,
         };
-        let jitter_buffer = AdaptiveAudioBuffer::new(preset);
+        let jitter_buffer =
+            AdaptiveAudioBuffer::new_with_format(preset, sample_rate, channels as usize);
         let renderer = NativeWasapiRenderer::open_default_shared(sample_rate, channels)?;
+        #[cfg(target_os = "linux")]
+        let output_resampler =
+            create_output_resampler(sample_rate, channels, renderer.sample_rate())?;
         Ok(Self {
             decoder,
             jitter_buffer,
             renderer,
+            #[cfg(target_os = "linux")]
+            output_resampler,
             packets_decoded: 0,
             frames_rendered: 0,
         })
@@ -231,18 +318,27 @@ impl NativeRustAudioPipeline {
         self.render_pcm_through_jitter(&pcm)
     }
 
-    /// Pushes decoded interleaved S16LE PCM samples through `AdaptiveAudioBuffer` and renders via WASAPI.
+    /// Pushes decoded interleaved S16LE PCM samples through the jitter buffer and PCM renderer.
     pub fn render_pcm_through_jitter(&mut self, pcm_samples: &[i16]) -> Result<usize, String> {
         if pcm_samples.is_empty() {
             return Ok(0);
         }
         self.jitter_buffer.push_samples(pcm_samples);
-        let pull_cnt = pcm_samples.len().min(self.jitter_buffer.available_samples());
+        let pull_cnt = pcm_samples
+            .len()
+            .min(self.jitter_buffer.available_samples());
         if pull_cnt == 0 {
             return Ok(0);
         }
         let processed = self.jitter_buffer.pull_samples(pull_cnt);
-        let written = self.renderer.write_pcm_s16le(&processed)?;
+        #[cfg(target_os = "linux")]
+        let output_samples = match self.output_resampler.as_mut() {
+            Some(resampler) => resampler.process(&processed)?,
+            None => processed,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let output_samples = processed;
+        let written = self.renderer.write_pcm_s16le(&output_samples)?;
         self.frames_rendered += written as u64;
         Ok(written)
     }
@@ -264,9 +360,74 @@ impl NativeRustAudioPipeline {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn create_output_resampler(
+    input_rate: u32,
+    channels: u16,
+    output_rate: u32,
+) -> Result<Option<StereoPcmResampler>, String> {
+    let input_rate = if input_rate == 0 { 48_000 } else { input_rate };
+    let channels = if channels == 0 { 2 } else { channels };
+    if input_rate == output_rate {
+        return Ok(None);
+    }
+    if channels != 2 {
+        return Err(format!(
+            "Linux sample-rate conversion requires stereo PCM, got {channels} channels"
+        ));
+    }
+    StereoPcmResampler::new(input_rate, output_rate).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_decoder_load_error_includes_dynamic_loader_detail() {
+        let path = std::env::temp_dir().join(format!(
+            "iphone-link-invalid-aac-decoder-{}-{}.so",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"not an ELF shared object").unwrap();
+
+        let result = ZlAacLib::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let error = match result {
+            Ok(_) => panic!("a text file must not load as a decoder library"),
+            Err(error) => error,
+        };
+        let prefix = format!(
+            "Failed to load AAC-ELD decoder library {}: ",
+            path.display()
+        );
+        assert!(error.starts_with(&prefix), "{error}");
+        assert!(error.len() > prefix.len(), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipeline_resamples_only_when_device_rate_differs() {
+        assert!(create_output_resampler(44_100, 2, 48_000)
+            .unwrap()
+            .is_some());
+        assert!(create_output_resampler(48_000, 2, 48_000)
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipeline_rejects_unsupported_multichannel_rate_conversion() {
+        let error = create_output_resampler(44_100, 1, 48_000).unwrap_err();
+
+        assert!(error.contains("requires stereo PCM"));
+    }
 
     #[test]
     fn test_patch_cookie() {
@@ -292,6 +453,7 @@ mod tests {
         assert_eq!(AudioBufferPreset::High.latency_ms(), 120);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_native_rust_audio_pipeline_end_to_end() {
         let dll_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -318,6 +480,7 @@ mod tests {
         assert!(res.is_ok() || res.is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_tahap239_pc_audio_bridge_start_stop() {
         let (ok, detail) = start_global_pc_audio_bridge();
@@ -1022,6 +1185,7 @@ fn found_candidates_slot() -> &'static std::sync::Mutex<String> {
     PC_AUDIO_FOUND_CANDIDATES.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
+#[cfg(windows)]
 fn build_audio_target_key(
     preferred_name: Option<&str>,
     preferred_model: Option<&str>,
@@ -1041,6 +1205,209 @@ fn build_audio_target_key(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn start_global_pc_audio_bridge_impl(
+    preferred_name: Option<&str>,
+    preferred_model: Option<&str>,
+    preferred_bt_mac: Option<&str>,
+    wait_ready_ms: u64,
+) -> (bool, String) {
+    let Some(bluetooth_address) = preferred_bt_mac
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_string)
+    else {
+        return (
+            false,
+            "The active iPhone session did not provide a Bluetooth address. Start mirroring and retry."
+                .to_string(),
+        );
+    };
+    let target_key = format!(
+        "{}|{}|{}",
+        preferred_name.unwrap_or_default().trim(),
+        preferred_model.unwrap_or_default().trim(),
+        normalize_bt_mac(&bluetooth_address)
+    );
+    let (active, connecting, current_target) = {
+        let slot = bridge_slot().lock().unwrap_or_else(|error| error.into_inner());
+        match slot.as_ref() {
+            Some(existing) if !existing.stop.load(std::sync::atomic::Ordering::SeqCst) => (
+                PC_AUDIO_BRIDGE_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
+                PC_AUDIO_BRIDGE_CONNECTING.load(std::sync::atomic::Ordering::SeqCst),
+                existing.target_key.clone(),
+            ),
+            _ => (false, false, String::new()),
+        }
+    };
+    if current_target == target_key && (active || connecting) {
+        let detail = global_pc_audio_bridge_full_status().2;
+        return (active, detail);
+    }
+
+    stop_global_pc_audio_bridge();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let detail = std::sync::Arc::new(std::sync::Mutex::new(
+        "Connecting to the iPhone Bluetooth audio profile...".to_string(),
+    ));
+    let detail_worker = detail.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(bool, String)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+    PC_AUDIO_BRIDGE_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_A2DP_REALLY_OPENED.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_LAST_CLOSED_BY_PEER.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_LAST_ATTEMPT_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_BRIDGE_CONNECTING.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let preferred_name = preferred_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let spawn_result = std::thread::Builder::new()
+        .name("iphone-linux-a2dp-bridge".into())
+        .spawn(move || {
+            let bridge = linux_a2dp::start(&bluetooth_address, &stop_worker);
+            let (mut loopback, source_name) = match bridge {
+                Ok(bridge) => bridge,
+                Err(error) => {
+                    if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = linux_a2dp::disconnect(&bluetooth_address);
+                    } else {
+                        PC_AUDIO_LAST_ATTEMPT_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut current) = detail_worker.lock() {
+                        *current = error.clone();
+                    }
+                    let _ = ready_tx.send((false, error));
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+
+            let device_name = preferred_name.unwrap_or_else(|| source_name.clone());
+            if let Ok(mut active_device) = active_device_slot().lock() {
+                *active_device = device_name.clone();
+            }
+            if let Ok(mut candidates) = found_candidates_slot().lock() {
+                *candidates = source_name.clone();
+            }
+            let active_detail = format!("Receiving iPhone Bluetooth audio through PipeWire ({device_name}).");
+            if let Ok(mut current) = detail_worker.lock() {
+                *current = active_detail.clone();
+            }
+            PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_A2DP_REALLY_OPENED.store(true, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_BRIDGE_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_LAST_ATTEMPT_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = ready_tx.send((true, active_detail));
+
+            let mut last_source_check = std::time::Instant::now();
+            let mut disconnected = false;
+            let mut bridge_error = None;
+            while !stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                match loopback.check_running() {
+                    Ok(Some(err_msg)) => {
+                        bridge_error = Some(err_msg);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        bridge_error = Some(error);
+                        break;
+                    }
+                }
+                if last_source_check.elapsed() >= Duration::from_secs(2) {
+                    last_source_check = std::time::Instant::now();
+                    match linux_a2dp::source_is_available(&bluetooth_address) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(error) => {
+                            bridge_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            loopback.stop();
+            if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = linux_a2dp::disconnect(&bluetooth_address);
+            }
+            PC_AUDIO_A2DP_REALLY_OPENED.store(false, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_BRIDGE_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+            if disconnected && !stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                PC_AUDIO_LAST_CLOSED_BY_PEER.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut current) = detail_worker.lock() {
+                    *current = "The iPhone Bluetooth audio profile disconnected.".to_string();
+                }
+            } else if let Some(error) = bridge_error {
+                PC_AUDIO_LAST_ATTEMPT_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut current) = detail_worker.lock() {
+                    *current = error;
+                }
+            }
+            if let Ok(mut active_device) = active_device_slot().lock() {
+                active_device.clear();
+            }
+            let _ = done_tx.send(());
+        });
+
+    match spawn_result {
+        Ok(join) => {
+            *bridge_slot().lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(PcAudioBridgeHandle {
+                    stop,
+                    done_rx: Some(done_rx),
+                    join: Some(join),
+                    detail: detail.clone(),
+                    target_key,
+                });
+            if wait_ready_ms == 0 {
+                return (false, "Connecting to the iPhone Bluetooth audio profile...".to_string());
+            }
+            ready_rx.recv_timeout(Duration::from_millis(wait_ready_ms)).unwrap_or_else(|_| {
+                (
+                    PC_AUDIO_BRIDGE_ACTIVE.load(std::sync::atomic::Ordering::SeqCst),
+                    detail
+                        .lock()
+                        .map(|current| current.clone())
+                        .unwrap_or_else(|_| "Bluetooth audio connection is still starting.".to_string()),
+                )
+            })
+        }
+        Err(error) => {
+            PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            PC_AUDIO_LAST_ATTEMPT_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            let detail = format!("Could not start the Linux Bluetooth audio worker: {error}");
+            (false, detail)
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn start_global_pc_audio_bridge_impl(
+    _preferred_name: Option<&str>,
+    _preferred_model: Option<&str>,
+    _preferred_bt_mac: Option<&str>,
+    _wait_ready_ms: u64,
+) -> (bool, String) {
+    PC_AUDIO_BRIDGE_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_BRIDGE_CONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_A2DP_REALLY_OPENED.store(false, std::sync::atomic::Ordering::SeqCst);
+    PC_AUDIO_LAST_ATTEMPT_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+    (false, "Bluetooth A2DP audio is not implemented for this platform.".to_string())
+}
+
+#[cfg(windows)]
 fn start_global_pc_audio_bridge_impl(
     preferred_name: Option<&str>,
     preferred_model: Option<&str>,
@@ -1133,6 +1500,8 @@ fn start_global_pc_audio_bridge_impl(
             #[cfg(windows)]
             let loopback_test = std::env::var("IPHONE_LINK_TEST_LOOPBACK_ONLY")
                 .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+            #[cfg(not(windows))]
+            let loopback_test = false;
             #[cfg(windows)]
             let a2dp_guard = if loopback_test {
                 None
@@ -1209,6 +1578,7 @@ fn start_global_pc_audio_bridge_impl(
             let _ = ready_tx.send((truly_active, detail));
 
             if truly_active {
+                #[cfg(windows)]
                 let mut liveness_ticks: u32 = 0;
                 while !stop_worker.load(std::sync::atomic::Ordering::Relaxed) {
                     #[cfg(windows)]
@@ -1333,7 +1703,7 @@ pub fn stop_global_pc_audio_bridge() {
     if let Some(mut h) = handle_opt {
         h.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(rx) = h.done_rx.take() {
-            if rx.recv_timeout(std::time::Duration::from_millis(450)).is_ok() {
+            if rx.recv_timeout(std::time::Duration::from_millis(850)).is_ok() {
                 if let Some(jh) = h.join.take() {
                     let _ = jh.join();
                 }
@@ -1416,6 +1786,18 @@ pub fn global_pc_audio_bridge_status() -> (bool, String) {
     (active, detail)
 }
 
+#[cfg(target_os = "linux")]
+pub fn pair_global_bluetooth_audio_device(bluetooth_address: Option<&str>) -> Result<String, String> {
+    let addr = bluetooth_address
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Start a paired mirroring session first so iPhone Link knows the iPhone Bluetooth MAC."
+                .to_string()
+        })?;
+    linux_a2dp::pair_and_trust(addr)
+}
+
 #[cfg(test)]
 mod tahap244_audio_targeting_tests {
     use super::*;
@@ -1490,5 +1872,25 @@ mod tahap244_audio_targeting_tests {
             global_pc_audio_bridge_state_kind(),
             "idle" | "active" | "connecting" | "error"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pc_audio_bridge_requires_the_active_iphone_bluetooth_address() {
+        let (ok, detail) = start_global_pc_audio_bridge();
+
+        assert!(!ok);
+        assert!(detail.contains("did not provide a Bluetooth address"));
+        assert!(!is_global_pc_audio_bridge_active());
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[test]
+    fn unsupported_platform_does_not_claim_a_bluetooth_audio_bridge() {
+        let (ok, detail) = start_global_pc_audio_bridge();
+
+        assert!(!ok);
+        assert!(detail.contains("not implemented"));
+        assert!(!is_global_pc_audio_bridge_active());
     }
 }

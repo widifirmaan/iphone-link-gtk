@@ -102,9 +102,92 @@ fn bind_tcp_reuseaddr(port: u16) -> io::Result<TcpListener> {
     Ok(unsafe { TcpListener::from_raw_socket(raw as u64) })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn bind_tcp_reuseaddr(port: u16) -> io::Result<TcpListener> {
+    use std::os::fd::FromRawFd;
+
+    let bind_addr = crate::connection::bind_addr_v4(port);
+    let ip_nbo = u32::from(*bind_addr.ip()).to_be();
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reuse: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&reuse as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr { s_addr: ip_nbo },
+        sin_zero: [0; 8],
+    };
+    let rc_bind = unsafe {
+        libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    let rc_listen = if rc_bind == 0 {
+        unsafe { libc::listen(fd, 16) }
+    } else {
+        -1
+    };
+    if rc_bind != 0 || rc_listen != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        return Err(err);
+    }
+    Ok(unsafe { TcpListener::from_raw_fd(fd) })
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn bind_tcp_reuseaddr(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(crate::connection::bind_addr_v4(port))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_event_sockets_ready(
+    listener: &TcpListener,
+    conns: &[(u64, TcpStream, Vec<u8>)],
+    timeout_ms: u64,
+) {
+    use std::os::fd::AsRawFd;
+    let mut fds = Vec::with_capacity(1 + conns.len());
+    fds.push(listener.as_raw_fd());
+    for (_, s, _) in conns {
+        fds.push(s.as_raw_fd());
+    }
+    let _ = super::poll_raw_fds(&fds, timeout_ms);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_event_sockets_ready(
+    _listener: &TcpListener,
+    _conns: &[(u64, TcpStream, Vec<u8>)],
+    timeout_ms: u64,
+) {
+    std::thread::sleep(Duration::from_millis(timeout_ms.min(25)));
+}
+
+#[cfg(target_os = "linux")]
+fn wait_listener_accept_ready(listener: &TcpListener, timeout_ms: u64) {
+    use std::os::fd::AsRawFd;
+    let _ = super::poll_raw_fds(&[listener.as_raw_fd()], timeout_ms);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_listener_accept_ready(_listener: &TcpListener, timeout_ms: u64) {
+    std::thread::sleep(Duration::from_millis(timeout_ms.min(25)));
 }
 
 fn ntp_timestamp_bytes() -> [u8; 8] {
@@ -318,7 +401,7 @@ fn spawn_timing_udp(
                     }
                 }
                 if !drained_any {
-                    let _ = wait_udp_readable(&sock, 20);
+                    let _ = wait_udp_readable(&sock, 80);
                 }
             }
         })?;
@@ -425,7 +508,7 @@ fn spawn_event_tcp(stop: Arc<AtomicBool>) -> io::Result<(u16, JoinHandle<()>)> {
                         }
                     }
                 });
-                std::thread::sleep(Duration::from_millis(10));
+                wait_event_sockets_ready(&listener, &conns, 100);
             }
             conns.clear();
         })?;
@@ -703,7 +786,7 @@ fn dispatch_rtsp(
             // iOS frequently sends TEARDOWN for audio (type=96) during first-click startup while
             // keeping mirror video (type=110), eventPort, timingPort, and RTSP alive!
             inc_trace_teardown();
-            let parsed_dict = plist::from_bytes(&req.body)
+            let parsed_dict = plist::from_bytes::<plist::Value>(&req.body)
                 .ok()
                 .and_then(|v| v.as_dictionary().cloned());
             let td_keys = parsed_dict
@@ -767,7 +850,7 @@ fn handle_setup(
     sink: &Arc<dyn AirPlaySink>,
     sess: &mut RtspSession,
 ) -> RtspResponse {
-    let val = match plist::from_bytes(body) {
+    let val = match plist::from_bytes::<plist::Value>(body) {
         Ok(v) => v,
         Err(_) => {
             record_airplay_trace("setup_parse_err", format!("bplist_len={}", body.len()));
@@ -969,7 +1052,7 @@ fn handle_setup(
         }
     }
 
-    let bp = plist::to_bytes_bplist00(&Value::Dictionary(resp)).unwrap_or_default();
+    let bp = crate::plist_to_bytes_binary(&Value::Dictionary(resp)).unwrap_or_default();
     RtspResponse::ok().bplist(bp)
 }
 
@@ -1046,7 +1129,7 @@ impl AirPlayServer {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(25));
+                            wait_listener_accept_ready(&listener, 120);
                         }
                         Err(_) => break,
                     }

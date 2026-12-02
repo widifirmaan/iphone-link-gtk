@@ -1,7 +1,9 @@
 //! Windows CNG (`bcrypt.dll`) hardware-accelerated cryptographic primitives
 //! for Apple RemotePairing Wi-Fi (`SHA-256`, `SHA-512`, `HMAC`, `HKDF`, `AES-128-GCM`, CSPRNG).
 
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::ptr;
 
 #[cfg(windows)]
@@ -743,6 +745,207 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{
+    aes128_cbc_decrypt_in_place, fill_random, hmac_sha256_chunks, hmac_sha512_chunks,
+    sha256_chunks, sha512_chunks, Aes128CbcKey, Aes128Ctr, AesGcmKey,
+};
+
+#[cfg(not(windows))]
+mod portable {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::{Aes128, Block};
+    use aes_gcm::aead::AeadInPlace;
+    use aes_gcm::{Aes128Gcm, Nonce, Tag};
+    use cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256, Sha512};
+
+    type Aes128CbcEncryptor = cbc::Encryptor<Aes128>;
+    type Aes128CbcDecryptor = cbc::Decryptor<Aes128>;
+
+    pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+        getrandom::getrandom(buf).map_err(|error| format!("OS random source failed: {error}"))
+    }
+
+    pub fn sha256_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for chunk in chunks {
+            digest.update(chunk);
+        }
+        digest.finalize().into()
+    }
+
+    pub fn sha512_chunks(chunks: &[&[u8]]) -> [u8; 64] {
+        let mut digest = Sha512::new();
+        for chunk in chunks {
+            digest.update(chunk);
+        }
+        digest.finalize().into()
+    }
+
+    pub fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key size");
+        for chunk in chunks {
+            mac.update(chunk);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    pub fn hmac_sha512_chunks(key: &[u8], chunks: &[&[u8]]) -> [u8; 64] {
+        let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("HMAC accepts any key size");
+        for chunk in chunks {
+            mac.update(chunk);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    pub struct AesGcmKey(Aes128Gcm);
+
+    impl AesGcmKey {
+        pub fn new(raw_key: &[u8]) -> Result<Self, String> {
+            Aes128Gcm::new_from_slice(raw_key)
+                .map(Self)
+                .map_err(|_| "AES-GCM requires a 128-bit key".to_string())
+        }
+
+        pub fn encrypt(
+            &self,
+            nonce: &[u8; 12],
+            aad: &[u8],
+            plaintext: &[u8],
+        ) -> Result<(Vec<u8>, [u8; 16]), String> {
+            let mut ciphertext = plaintext.to_vec();
+            let tag = self
+                .0
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut ciphertext)
+                .map_err(|_| "AES-GCM encryption failed".to_string())?;
+            Ok((ciphertext, tag.into()))
+        }
+
+        pub fn decrypt_into(
+            &self,
+            nonce: &[u8; 12],
+            aad: &[u8],
+            ciphertext: &[u8],
+            tag: &[u8; 16],
+            out: &mut Vec<u8>,
+        ) -> Result<usize, String> {
+            let mut plaintext = ciphertext.to_vec();
+            self.0
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(nonce),
+                    aad,
+                    &mut plaintext,
+                    Tag::from_slice(tag),
+                )
+                .map_err(|_| "AES-GCM authentication failed".to_string())?;
+            let written = plaintext.len();
+            out.extend_from_slice(&plaintext);
+            Ok(written)
+        }
+
+        pub fn decrypt(
+            &self,
+            nonce: &[u8; 12],
+            aad: &[u8],
+            ciphertext: &[u8],
+            tag: &[u8; 16],
+        ) -> Result<Vec<u8>, String> {
+            let mut plaintext = Vec::with_capacity(ciphertext.len());
+            self.decrypt_into(nonce, aad, ciphertext, tag, &mut plaintext)?;
+            Ok(plaintext)
+        }
+    }
+
+    pub struct Aes128Ctr {
+        cipher: Aes128,
+        counter: u128,
+        keystream_block: [u8; 16],
+        keystream_pos: usize,
+    }
+
+    impl Aes128Ctr {
+        pub fn new(key: &[u8; 16], iv: &[u8; 16]) -> Result<Self, String> {
+            Ok(Self {
+                cipher: Aes128::new_from_slice(key)
+                    .map_err(|_| "AES-128 requires a 128-bit key".to_string())?,
+                counter: u128::from_be_bytes(*iv),
+                keystream_block: [0; 16],
+                keystream_pos: 16,
+            })
+        }
+
+        fn refill(&mut self) {
+            let mut block = Block::default();
+            block.copy_from_slice(&self.counter.to_be_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream_block.copy_from_slice(&block);
+            self.keystream_pos = 0;
+        }
+
+        pub fn snapshot(&self) -> (u128, [u8; 16], usize) {
+            (self.counter, self.keystream_block, self.keystream_pos)
+        }
+
+        pub fn restore(&mut self, snapshot: (u128, [u8; 16], usize)) {
+            self.counter = snapshot.0;
+            self.keystream_block = snapshot.1;
+            self.keystream_pos = snapshot.2.min(16);
+        }
+
+        pub fn apply_keystream(&mut self, data: &mut [u8]) -> Result<(), String> {
+            for byte in data {
+                if self.keystream_pos == 16 {
+                    self.refill();
+                }
+                *byte ^= self.keystream_block[self.keystream_pos];
+                self.keystream_pos += 1;
+            }
+            Ok(())
+        }
+    }
+
+    pub struct Aes128CbcKey([u8; 16]);
+
+    impl Aes128CbcKey {
+        pub fn new(key: &[u8; 16]) -> Result<Self, String> {
+            Ok(Self(*key))
+        }
+
+        pub fn decrypt_in_place(&self, iv: &[u8; 16], data: &mut [u8]) -> Result<(), String> {
+            let full_len = data.len() / 16 * 16;
+            if full_len == 0 {
+                return Ok(());
+            }
+            Aes128CbcDecryptor::new((&self.0).into(), iv.into())
+                .decrypt_padded_mut::<NoPadding>(&mut data[..full_len])
+                .map_err(|_| "AES-CBC decryption failed".to_string())?;
+            Ok(())
+        }
+
+        pub fn encrypt_in_place(&self, iv: &[u8; 16], data: &mut [u8]) -> Result<(), String> {
+            let full_len = data.len() / 16 * 16;
+            if full_len == 0 {
+                return Ok(());
+            }
+            Aes128CbcEncryptor::new((&self.0).into(), iv.into())
+                .encrypt_padded_mut::<NoPadding>(&mut data[..full_len], full_len)
+                .map_err(|_| "AES-CBC encryption failed".to_string())?;
+            Ok(())
+        }
+    }
+
+    pub fn aes128_cbc_decrypt_in_place(
+        key: &[u8; 16],
+        iv: &[u8; 16],
+        data: &mut [u8],
+    ) -> Result<(), String> {
+        Aes128CbcKey::new(key)?.decrypt_in_place(iv, data)
+    }
+}
+
+#[cfg(not(windows))]
+pub use portable::{
     aes128_cbc_decrypt_in_place, fill_random, hmac_sha256_chunks, hmac_sha512_chunks,
     sha256_chunks, sha512_chunks, Aes128CbcKey, Aes128Ctr, AesGcmKey,
 };

@@ -24,7 +24,7 @@ use idevice::{
     },
     tcp::adapter::Adapter,
     usbmuxd::{Connection, UsbmuxdAddr},
-    ReadWrite,
+    IdeviceService as _, ReadWrite,
 };
 use serde_json::{json, Map, Value};
 use tracing::debug;
@@ -35,7 +35,15 @@ use crate::wifi_discovery::{
     REMOTEPAIRING_SERVICE,
 };
 
-pub use idevice::remote_pairing::{compute_auth_tag, compute_auth_tag_bytes, validate_auth_tag};
+pub use idevice::remote_pairing::{compute_auth_tag, PeerDevice};
+
+pub fn compute_auth_tag_bytes(alt_irk: &[u8; 16], service_identifier: &str) -> [u8; 6] {
+    compute_auth_tag(alt_irk, service_identifier)
+}
+
+pub fn validate_auth_tag(alt_irk: &[u8], service_identifier: &str, auth_tag: &str) -> bool {
+    PeerDevice::validate_auth_tag(alt_irk, service_identifier, auth_tag)
+}
 
 pub const APPLE_MOBDEV2_SERVICE: &str = "_apple-mobdev2._tcp.local.";
 
@@ -140,9 +148,51 @@ pub fn configure_low_latency_std_tcp(stream: &TcpStream) {
     apply_win32_tcp_tuning(stream.as_raw_socket() as usize);
 }
 
+#[cfg(target_os = "linux")]
+fn apply_linux_tcp_tuning(fd: std::os::fd::RawFd) {
+    let buf_sz: libc::c_int = 4 * 1024 * 1024;
+    let keepalive: libc::c_int = 1;
+    let quickack: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&buf_sz as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&buf_sz as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&keepalive as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&quickack as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 #[cfg(not(windows))]
 pub fn configure_low_latency_std_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_linux_tcp_tuning(stream.as_raw_fd());
+    }
 }
 
 #[cfg(windows)]
@@ -155,6 +205,11 @@ pub fn configure_low_latency_tokio_tcp(stream: &tokio::net::TcpStream) {
 #[cfg(not(windows))]
 pub fn configure_low_latency_tokio_tcp(stream: &tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_linux_tcp_tuning(stream.as_raw_fd());
+    }
 }
 
 fn md5(data: &[u8]) -> [u8; 16] {
@@ -278,6 +333,29 @@ pub fn hostname() -> String {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        let mut buf = [0 as libc::c_char; 256];
+        if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
+            let len = buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(buf.len());
+            let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+            if let Ok(name) = String::from_utf8(bytes) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        if let Ok(etc) = std::fs::read_to_string("/etc/hostname") {
+            let trimmed = etc.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
     if let Ok(v) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -304,7 +382,8 @@ pub struct Record {
     pub public_key: Vec<u8>,
 }
 
-/// Candidate pairing directories (`IPHONE_LINK_PAIRING_DIR`, `%LOCALAPPDATA%\iPhoneLink\pairing`, `~/.pymobiledevice3`).
+/// Candidate pairing directories (`IPHONE_LINK_PAIRING_DIR`, `%LOCALAPPDATA%\iPhoneLink\pairing` /
+/// `$XDG_DATA_HOME/iphone-link/pairing`, `~/.pymobiledevice3`).
 pub fn record_dirs() -> Vec<PathBuf> {
     if let Ok(override_dir) = std::env::var("IPHONE_LINK_PAIRING_DIR") {
         let trimmed = override_dir.trim();
@@ -313,8 +392,13 @@ pub fn record_dirs() -> Vec<PathBuf> {
         }
     }
     let mut dirs = Vec::new();
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local).join("iPhoneLink").join("pairing"));
+    }
+    #[cfg(not(windows))]
+    if let Some(unified) = crate::app_paths::unified_localappdata_dir() {
+        dirs.push(unified.join("pairing"));
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         dirs.push(PathBuf::from(home).join(".pymobiledevice3"));
@@ -341,7 +425,7 @@ pub fn records(dir: &Path) -> Vec<Record> {
         else {
             continue;
         };
-        let Ok(val) = plist::from_file(entry.path()) else {
+        let Ok(val) = plist::from_file::<_, plist::Value>(entry.path()) else {
             continue;
         };
         let Some(d) = val.into_dictionary() else {
@@ -443,7 +527,7 @@ pub fn rp_file(r: &Record, identifier: &str) -> Result<RpPairingFile, String> {
     d.insert("private_key".into(), plist::Value::Data(r.private_key.clone()));
     d.insert("identifier".into(), plist::Value::String(identifier.to_string()));
     d.insert("alt_irk".into(), plist::Value::Data(r.peer_alt_irk.to_vec()));
-    let bytes = plist::to_bytes_xml(&plist::Value::Dictionary(d))
+    let bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(d))
         .map_err(|e| format!("pair record xml: {e}"))?;
     RpPairingFile::from_bytes(&bytes).map_err(|e| format!("pair record parse: {e}"))
 }
@@ -496,7 +580,7 @@ pub fn load_wifi_state_value() -> Value {
             "updated_at": ""
         });
     };
-    let Ok(mut val) = serde_json::from_str(&raw) else {
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
         return json!({
             "devices": {},
             "enabled_udids": [],
@@ -1254,7 +1338,7 @@ pub fn verify_lockdown_query_type(
     );
     req.insert("Request".into(), plist::Value::String("QueryType".into()));
 
-    let Ok(body) = plist::to_bytes_xml(&plist::Value::Dictionary(req)) else {
+    let Ok(body) = crate::plist_to_bytes_xml(&plist::Value::Dictionary(req)) else {
         return false;
     };
     let len = body.len() as u32;
@@ -1275,7 +1359,7 @@ pub fn verify_lockdown_query_type(
     if stream.read_exact(&mut resp_buf).is_err() {
         return false;
     }
-    let Ok(val) = plist::from_bytes(&resp_buf) else {
+    let Ok(val) = plist::from_bytes::<plist::Value>(&resp_buf) else {
         return false;
     };
     let Some(dict) = val.as_dictionary() else {
@@ -1405,7 +1489,30 @@ fn arp_private_lan_ips() -> Vec<String> {
         }
         ips
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(txt) = std::fs::read_to_string("/proc/net/arp") else {
+            return Vec::new();
+        };
+        let mut ips = Vec::new();
+        for line in txt.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let Some(ip) = cols.next() else {
+                continue;
+            };
+            let _hw_type = cols.next();
+            let flags = cols.next().unwrap_or("");
+            // Skip incomplete ARP entries (0x0)
+            if flags == "0x0" {
+                continue;
+            }
+            if is_private_lan_ip(ip) && is_ip_on_local_subnets(ip) && !ips.iter().any(|existing| existing == ip) {
+                ips.push(ip.to_string());
+            }
+        }
+        ips
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         Vec::new()
     }
@@ -1589,7 +1696,7 @@ impl WifiStatusPayload {
     }
 
     pub fn to_json_string(&self) -> String {
-        self.to_json_value().to_json_string()
+        self.to_json_value().to_string()
     }
 
     /// Full `/api/wifi` HTTP JSON response with top-level & nested `"wifi"` parity fields.
@@ -1601,7 +1708,7 @@ impl WifiStatusPayload {
         root.insert("ok".into(), Value::Bool(true));
         root.insert("native".into(), Value::Bool(true));
         root.insert("wifi".into(), self.to_json_value());
-        Value::Object(root).to_json_string()
+        Value::Object(root).to_string()
     }
 }
 
@@ -1640,7 +1747,7 @@ fn enrich_wifi_device_metadata_over_lockdown(ip: &str, udid: &str, timeout_ms: u
         req.insert("ProtocolVersion".into(), plist::Value::String("2".into()));
         req.insert("Request".into(), plist::Value::String("GetValue".into()));
         req.insert("Key".into(), plist::Value::String(key.into()));
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(req)).ok()?;
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(req)).ok()?;
         let len = body.len() as u32;
         s.write_all(&len.to_be_bytes()).ok()?;
         s.write_all(&body).ok()?;
@@ -1653,7 +1760,7 @@ fn enrich_wifi_device_metadata_over_lockdown(ip: &str, udid: &str, timeout_ms: u
         }
         let mut rbuf = vec![0u8; rlen];
         s.read_exact(&mut rbuf).ok()?;
-        let val = plist::from_bytes(&rbuf).ok()?;
+        let val = plist::from_bytes::<plist::Value>(&rbuf).ok()?;
         val.as_dictionary()?
             .get("Value")
             .and_then(|v| v.as_string())
@@ -2183,8 +2290,9 @@ pub fn prepare_wifi_over_usb(udid: Option<&str>) -> Result<WifiPairResult, Strin
                 .await
                 .map_err(|e| format!("connect {e}"))?;
             let mut rp_stream = service
-                .into_inner_stream()
-                .map_err(|e| format!("stream {e}"))?;
+                .idevice
+                .get_socket()
+                .ok_or_else(|| "remote pairing service has no connected socket".to_string())?;
             crate::rp_wifi_tls::pair_usb_remotepairing_lockdown(
                 &mut rp_stream,
                 &host,
@@ -2385,7 +2493,7 @@ pub fn scan_wifi_json(udid: Option<&str>, timeout_ms: u64) -> String {
     obj.insert("wifi".into(), wifi_st.to_json_value());
     obj.insert("message_id".into(), Value::String(msg_id));
     obj.insert("message_en".into(), Value::String(msg_en));
-    Value::Object(obj).to_json_string()
+    Value::Object(obj).to_string()
 }
 
 /// Runs 1-time USB Wi-Fi Lockdown & RemotePairing setup and returns `/api/wifi/pair` JSON.
@@ -2398,7 +2506,7 @@ pub fn pair_wifi_json(udid: Option<&str>) -> String {
                 _ => Map::new(),
             };
             obj.insert("wifi".into(), wifi_st.to_json_value());
-            Value::Object(obj).to_json_string()
+            Value::Object(obj).to_string()
         }
         Err(err) => {
             let clean_err = crate::diag_log::sanitize_ui_no_raw_udid(&err);
@@ -2427,7 +2535,7 @@ pub fn pair_wifi_json(udid: Option<&str>) -> String {
             obj.insert("wifi".into(), wifi_st.to_json_value());
             obj.insert("message_id".into(), Value::String(msg_id));
             obj.insert("message_en".into(), Value::String(msg_en));
-            Value::Object(obj).to_json_string()
+            Value::Object(obj).to_string()
         }
     }
 }
@@ -2439,18 +2547,18 @@ pub fn pair_wifi_json(udid: Option<&str>) -> String {
 pub struct Tunnel {
     pub adapter: Adapter,
     pub rsd_port: u16,
-    pub control: RemotePairingClient<Box<dyn ReadWrite>>,
+    pub control: RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>,
 }
 
 /// Raw unlocked CoreDevice IPv6 tunnel stream + control channel returned over Wi-Fi `RemotePairing`.
 pub struct RawWifiCdTunnel {
-    pub stream: Box<dyn ReadWrite>,
+    pub stream:
+        idevice::remote_pairing::tls_psk::TlsPskStream<tokio::net::TcpStream>,
     pub client_ip: std::net::Ipv6Addr,
     pub server_ip: std::net::Ipv6Addr,
     pub rsd_port: u16,
-    pub control: RemotePairingClient<Box<dyn ReadWrite>>,
+    pub control: RemotePairingClient<RpPairingSocket<Box<dyn ReadWrite>>>,
     pub mtu: usize,
-    pub loopback_target: Option<SocketAddr>,
 }
 
 async fn connect_raw_inner(addr: SocketAddr, record: &Record) -> Result<RawWifiCdTunnel, String> {
@@ -2505,7 +2613,6 @@ async fn connect_raw_inner(addr: SocketAddr, record: &Record) -> Result<RawWifiC
         IpAddr::V6(v6) => v6,
         IpAddr::V4(v4) => v4.to_ipv6_mapped(),
     };
-    let loopback_target = info.rsd_loopback_port.map(|p| SocketAddr::new(addr.ip(), p));
     Ok(RawWifiCdTunnel {
         stream: tunnel.into_inner(),
         client_ip: to_v6(ours),
@@ -2513,7 +2620,6 @@ async fn connect_raw_inner(addr: SocketAddr, record: &Record) -> Result<RawWifiC
         rsd_port: info.server_rsd_port,
         control,
         mtu: info.mtu as usize,
-        loopback_target,
     })
 }
 
@@ -2521,11 +2627,10 @@ async fn connect_raw_inner(addr: SocketAddr, record: &Record) -> Result<RawWifiC
 pub async fn connect(addr: SocketAddr, record: &Record) -> Result<Tunnel, String> {
     let raw = connect_raw_inner(addr, record).await?;
     let mut adapter = Adapter::new(
-        raw.stream,
+        Box::new(raw.stream),
         IpAddr::V6(raw.client_ip),
         IpAddr::V6(raw.server_ip),
-    )
-    .with_loopback_target(raw.loopback_target);
+    );
     adapter.set_mss(raw.mtu.saturating_sub(60));
     Ok(Tunnel {
         adapter,
@@ -2649,7 +2754,7 @@ mod tests {
                         "UniqueDeviceID".into(),
                         plist::Value::String("00008150-TESTWIFI".into()),
                     );
-                    let rb = plist::to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
+                    let rb = crate::plist_to_bytes_xml(&plist::Value::Dictionary(resp)).unwrap();
                     let _ = s.write_all(&(rb.len() as u32).to_be_bytes());
                     let _ = s.write_all(&rb);
                     let _ = s.flush();
@@ -2798,7 +2903,7 @@ mod tests {
             plist::from_bytes(&body).unwrap().into_dictionary().unwrap()
         }
         fn write_mux(s: &mut TcpStream, d: plist::Dictionary) {
-            let b = plist::to_bytes_xml(&plist::Value::Dictionary(d)).unwrap();
+            let b = crate::plist_to_bytes_xml(&plist::Value::Dictionary(d)).unwrap();
             let total = (16 + b.len()) as u32;
             let mut hdr = [0u8; 16];
             hdr[0..4].copy_from_slice(&total.to_le_bytes());
@@ -2818,7 +2923,7 @@ mod tests {
             plist::from_bytes(&b).ok()?.into_dictionary()
         }
         fn write_lp(s: &mut TcpStream, d: plist::Dictionary) {
-            let b = plist::to_bytes_xml(&plist::Value::Dictionary(d)).unwrap();
+            let b = crate::plist_to_bytes_xml(&plist::Value::Dictionary(d)).unwrap();
             s.write_all(&(b.len() as u32).to_be_bytes()).unwrap();
             s.write_all(&b).unwrap();
             s.flush().unwrap();
@@ -2854,7 +2959,7 @@ mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("H1".into()));
                                     let mut resp = plist::Dictionary::new();
-                                    resp.insert("PairRecordData".into(), plist::Value::Data(plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap()));
+                                    resp.insert("PairRecordData".into(), plist::Value::Data(crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap()));
                                     write_mux(&mut s, resp);
                                 }
                                 "Connect" => {
@@ -2990,7 +3095,7 @@ mod tests {
         assert_eq!(loaded.reachable, Some(true));
 
         let payload = get_wifi_status(Some("00008150-TEST-DEV-A"), false);
-        let pjson = payload.to_json_string();
+        let pjson = payload.to_string();
         assert!(pjson.contains(r#""Alpha Phone""#), "missing name in wifi payload: {pjson}");
         assert!(pjson.contains(r#""iPhone 17 Pro""#), "missing model in wifi payload: {pjson}");
         assert!(pjson.contains(r#""198.51.100.49""#), "missing ip in wifi payload: {pjson}");

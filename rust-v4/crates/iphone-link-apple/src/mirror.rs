@@ -9,10 +9,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use idevice::core_device::{
-    build_keyframe_request, build_rtcp_receiver_report_sdes, build_screen_audio_offer,
-    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters, is_rtcp,
-    CallInfoBlob, DisplayServiceClient, FrameTrim, HevcDepacketizer, ReportBlock, RtpPacket,
+    build_keyframe_request, build_screen_audio_offer, build_screen_video_offer,
+    build_start_audio_parameters, build_start_video_parameters, is_rtcp, CallInfoBlob,
+    DisplayServiceClient, HevcDepacketizer, ReportBlock, RtpPacket,
 };
+use idevice::RsdService as _;
+use crate::video_compat::{build_rtcp_receiver_report_sdes, split_annexb_nalus, FrameTrim};
 use iphone_link_audio::{
     patch_aac_eld_cookie, wasapi_output::probe_wasapi_shared_engine, AdaptiveAudioBuffer,
     AudioBufferPreset, ZeroDoubleAudioController,
@@ -321,7 +323,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// Encodes an Annex-B access unit into `mirror.js` WebCodecs `hvcC` stream framing:
 /// `[4-byte BE len = 1 + nals.len()][1-byte type: 0=key, 1=delta, 2=reset][4-byte BE nal_len + nal...]`.
 pub fn encode_hvcc_live_chunk(annex_b_au: &[u8], frame_type: u8) -> Option<Vec<u8>> {
-    let nalus = idevice::core_device::split_annexb_nalus(annex_b_au);
+    let nalus = split_annexb_nalus(annex_b_au);
     if nalus.is_empty() {
         return None;
     }
@@ -428,12 +430,14 @@ pub async fn stream(
         .await
         .map_err(|e| format!("display service: {e:?}"))?;
     let udp = |e| format!("udp: {e:?}");
-    let audio_udp = link.adapter.bind_udp(0).await.map_err(udp)?;
-    let video_udp = link.adapter.bind_udp(0).await.map_err(udp)?;
+    let audio_udp = Arc::new(link.adapter.bind_udp(0).await.map_err(udp)?);
+    let video_udp = Arc::new(link.adapter.bind_udp(0).await.map_err(udp)?);
     let host = link.adapter.host_ip().to_string();
     let peer = link.adapter.peer_ip().to_string();
     let call_info = CallInfoBlob::default();
-    let session = new_uuid_upper();
+    let session = new_uuid_upper()
+        .parse()
+        .map_err(|e| format!("session UUID: {e}"))?;
 
     let audio_offer = build_screen_audio_offer(&new_uuid_upper(), &call_info)
         .map_err(|e| format!("audio offer: {e:?}"))?;
@@ -445,7 +449,7 @@ pub async fn stream(
             50000,
             audio_offer,
             CLIENT_SUPPORTED_FEATURES,
-            &session,
+            session,
         ))
         .await
     {
@@ -479,7 +483,7 @@ pub async fn stream(
             video_offer,
             CLIENT_SUPPORTED_FEATURES,
             1,
-            &session,
+            session,
         ))
         .await
         .map_err(|e| match device_error(&format!("{e:?}")) {
@@ -498,65 +502,40 @@ pub async fn stream(
         VideoErr(String),
     }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<MediaEvent>();
 
-    let v_sock = video_udp.try_clone_std().map_err(udp)?;
-    let _ = v_sock.set_nonblocking(false);
-    let _ = v_sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let v_stop = stop_flag.clone();
+    let v_sock = Arc::clone(&video_udp);
     let v_tx = tx.clone();
-    let v_thread = std::thread::Builder::new()
-        .name("mirror-video-rtp".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 65536];
-            while !v_stop.load(Ordering::Relaxed) {
-                match v_sock.recv(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        let _ = v_tx.send(MediaEvent::Video(buf[..n].to_vec()));
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = v_tx.send(MediaEvent::VideoErr(format!("video: {e:?}")));
+    let v_task = tokio::spawn(async move {
+        loop {
+            match v_sock.recv().await {
+                Ok(datagram) => {
+                    if v_tx.send(MediaEvent::Video(datagram.data)).is_err() {
                         break;
                     }
-                    _ => {}
+                }
+                Err(error) => {
+                    let _ = v_tx.send(MediaEvent::VideoErr(format!("video: {error:?}")));
+                    break;
                 }
             }
-        })
-        .map_err(|e| format!("video thread: {e}"))?;
+        }
+    });
 
-    let a_sock = audio_udp.try_clone_std().map_err(udp)?;
-    let _ = a_sock.set_nonblocking(false);
-    let _ = a_sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let a_stop = stop_flag.clone();
+    let a_sock = Arc::clone(&audio_udp);
     let a_tx = tx;
-    let a_thread = std::thread::Builder::new()
-        .name("mirror-audio-rtp".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; 16384];
-            while !a_stop.load(Ordering::Relaxed) {
-                match a_sock.recv(&mut buf) {
-                    Ok(n) if n > 0 => {
-                        let _ = a_tx.send(MediaEvent::Audio(buf[..n].to_vec()));
+    let a_task = tokio::spawn(async move {
+        loop {
+            match a_sock.recv().await {
+                Ok(datagram) => {
+                    if a_tx.send(MediaEvent::Audio(datagram.data)).is_err() {
+                        break;
                     }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                    _ => {}
                 }
+                Err(_) => break,
             }
-        })
-        .map_err(|e| format!("audio thread: {e}"))?;
+        }
+    });
 
     let mut depack = HevcDepacketizer::new();
     let mut au = Vec::new();
@@ -599,7 +578,7 @@ pub async fn stream(
                 }
                 let mut done = false;
                 for (seq, ts, payload, marker) in packets {
-                    depack.push_rtp(seq, ts, &payload);
+                    depack.push(seq, ts, &payload);
                     au.extend_from_slice(&depack.take_output());
                     if marker && !au.is_empty() {
                         frame_at = Instant::now();
@@ -648,7 +627,7 @@ pub async fn stream(
                 };
                 fir_seq = fir_seq.wrapping_add(1);
                 let req = build_keyframe_request(r.ours, "iphonelink", media, &[block], fir_seq);
-                let _ = video_udp.send_to(r.port, &req).await;
+                let _ = video_udp.send_to(r.port, req).await;
             }
         }
 
@@ -659,14 +638,15 @@ pub async fn stream(
             }
             if let Some(r) = audio_rtcp {
                 let rr = build_rtcp_receiver_report_sdes(r.ours, r.theirs, audio_seq, "iphonelink");
-                let _ = audio_udp.send_to(r.port, &rr).await;
+                let _ = audio_udp.send_to(r.port, rr).await;
             }
         }
     };
 
-    stop_flag.store(true, Ordering::Relaxed);
-    let _ = v_thread.join();
-    let _ = a_thread.join();
+    v_task.abort();
+    a_task.abort();
+    let _ = v_task.await;
+    let _ = a_task.await;
     let _ = tokio::time::timeout(Duration::from_secs(3), client.stop_media_stream()).await;
     result
 }
@@ -3992,7 +3972,7 @@ pub fn run_long_session_endurance_benchmark(frame_count: usize) -> EnduranceBenc
         ap.extend_from_slice(&(nalu.len() as u16).to_be_bytes());
         ap.extend_from_slice(nalu);
     }
-    let _ = depack.push(&ap, 0, false);
+    let _ = depack.push(0, 0, &ap);
 
     // Prime 2 packets for MAIN_SSRC so SsrcPicker locks onto MAIN_SSRC before loop
     let idr_nal = vec![19 << 1, 0x01, 0xAF, 0x10];
@@ -4029,8 +4009,8 @@ pub fn run_long_session_endurance_benchmark(frame_count: usize) -> EnduranceBenc
                 true,
             ),
         ) {
-            for (_s, _t, p, m) in packets {
-                let _ = depack.push(&p, now_ms as u32, m);
+            for (seq, timestamp, payload, _marker) in packets {
+                let _ = depack.push(seq, timestamp, &payload);
             }
         }
 

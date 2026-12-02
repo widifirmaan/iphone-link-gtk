@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use idevice::{
     amfi::AmfiClient,
-    lockdown::LockdownClient,
     provider::IdeviceProvider as _,
     usbmuxd::{Connection, UsbmuxdAddr},
+    IdeviceService as _,
 };
 
 use crate::link::{block_on, usbmux};
@@ -151,7 +151,7 @@ pub fn execute_amfi_unlock_over_stream<S: std::io::Read + std::io::Write>(
     ) -> Result<plist::Dictionary, String> {
         let mut req = plist::Dictionary::new();
         req.insert("action".into(), plist::Value::from(action));
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(req))
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(req))
             .map_err(|e| format!("plist encode: {e}"))?;
         let len = u32::try_from(body.len()).map_err(|_| "plist too large".to_string())?;
         s.write_all(&len.to_be_bytes())
@@ -170,7 +170,7 @@ pub fn execute_amfi_unlock_over_stream<S: std::io::Read + std::io::Write>(
         let mut resp_buf = vec![0u8; resp_len];
         s.read_exact(&mut resp_buf)
             .map_err(|e| format!("amfi read body: {e}"))?;
-        plist::from_bytes(&resp_buf)
+        plist::from_bytes::<plist::Value>(&resp_buf)
             .map_err(|e| format!("amfi plist decode: {e}"))?
             .into_dictionary()
             .ok_or_else(|| "amfi plist root not dictionary".to_string())
@@ -232,23 +232,6 @@ pub fn query_developer_mode_status(udid: Option<&str>) -> Result<bool, String> {
         let addr = UsbmuxdAddr::from_env_var().map_err(|e| format!("usbmuxd addr: {e}"))?;
         let provider = target.to_provider(addr, "iphone-link");
 
-        // Primary path: Lockdown TLS session (`com.apple.security.mac.amfi` -> `DeveloperModeStatus`)
-        if let Ok(mut lockdown) = LockdownClient::connect(&provider).await {
-            let pairing_opt = provider
-                .get_pairing_file()
-                .await
-                .ok()
-                .or_else(|| idevice::provider::PairingFile::load_from_lockdown_dir(&target.udid));
-            if let Some(pairing) = pairing_opt {
-                let _ = lockdown.start_session(&pairing).await;
-            }
-            if let Ok(status) = lockdown.get_developer_mode_status().await {
-                set_cached_devmode(&target.udid, status);
-                return Ok(status);
-            }
-        }
-
-        // Secondary path: AMFI Lockdown service (`com.apple.amfi.lockdown`, action=3)
         let mut amfi = AmfiClient::connect(&provider)
             .await
             .map_err(|e| format!("amfi connect: {e}"))?;
@@ -444,20 +427,7 @@ pub fn unlock_developer_mode_menu(
 
         let dev_enabled = match amfi.get_developer_mode_status().await {
             Ok(b) => b,
-            Err(_) => match LockdownClient::connect(&provider).await {
-                Ok(mut ld) => {
-                    let pairing_opt = provider
-                        .get_pairing_file()
-                        .await
-                        .ok()
-                        .or_else(|| idevice::provider::PairingFile::load_from_lockdown_dir(&target_udid));
-                    if let Some(pf) = pairing_opt {
-                        let _ = ld.start_session(&pf).await;
-                    }
-                    ld.get_developer_mode_status().await.unwrap_or(false)
-                }
-                Err(_) => false,
-            },
+            Err(_) => false,
         };
 
         set_cached_devmode(&target_udid, dev_enabled);
@@ -520,7 +490,7 @@ mod tests {
     }
 
     fn write_usbmux_resp(s: &mut std::net::TcpStream, dict: plist::Dictionary) {
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
         let total = (16 + body.len()) as u32;
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&total.to_le_bytes());
@@ -542,7 +512,7 @@ mod tests {
     }
 
     fn write_len_plist(s: &mut std::net::TcpStream, dict: plist::Dictionary) {
-        let body = plist::to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
+        let body = crate::plist_to_bytes_xml(&plist::Value::Dictionary(dict)).unwrap();
         let len = body.len() as u32;
         s.write_all(&len.to_be_bytes()).unwrap();
         s.write_all(&body).unwrap();
@@ -591,7 +561,7 @@ mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("H1".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("B1".into()));
-                                    let bytes = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(bytes));
                                     write_usbmux_resp(&mut s, resp);
@@ -766,7 +736,7 @@ mod tests {
                                     let mut pair = plist::Dictionary::new();
                                     pair.insert("HostID".into(), plist::Value::String("H285".into()));
                                     pair.insert("SystemBUID".into(), plist::Value::String("B285".into()));
-                                    let bytes = plist::to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
+                                    let bytes = crate::plist_to_bytes_xml(&plist::Value::Dictionary(pair)).unwrap();
                                     let mut resp = plist::Dictionary::new();
                                     resp.insert("PairRecordData".into(), plist::Value::Data(bytes));
                                     write_usbmux_resp(&mut s, resp);

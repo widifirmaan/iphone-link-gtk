@@ -4,8 +4,12 @@
 //! Zero external crates (`LoadLibraryW` + `GetProcAddress` directly via `kernel32.dll`).
 //! Searches only neutral relative locations (never hardcoded developer paths).
 
+#[cfg(windows)]
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 use super::hex_decode;
@@ -21,7 +25,13 @@ const FP_HEADER: &str = "46504c590301040000000014";
 
 pub const ENV_PLAYFAIR_DLL: &str = "IPHONE_LINK_PLAYFAIR_DLL";
 
+#[cfg(windows)]
 type PlayfairDecryptFn = unsafe extern "C" fn(*const u8, *const u8, *mut u8);
+
+#[cfg(not(windows))]
+extern "C" {
+    fn playfair_decrypt(message3: *const u8, cipher_text: *const u8, key_out: *mut u8);
+}
 
 #[cfg(windows)]
 mod win_dl {
@@ -152,7 +162,7 @@ pub fn ensure_loaded() -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn ensure_loaded() -> Result<(), String> {
-    Err("playfair.dll is only supported on Windows".into())
+    Ok(())
 }
 
 /// Per-RTSP-connection FairPlay v3 session state.
@@ -185,9 +195,7 @@ impl FairPlay {
         }
     }
 
-    /// Decrypts the 72-byte `ekey` from AirPlay `SETUP` into a 16-byte FairPlay AES key
-    /// using `playfair.dll` (`zl_playfair_decrypt`).
-    #[cfg(windows)]
+    /// Decrypts the 72-byte `ekey` from AirPlay `SETUP` into a 16-byte FairPlay AES key.
     pub fn decrypt(&self, ekey: &[u8]) -> Result<[u8; 16], String> {
         let keymsg = self
             .keymsg
@@ -195,22 +203,31 @@ impl FairPlay {
             .filter(|k| k.len() == 164)
             .ok_or_else(|| "FairPlay handshake belum selesai (keymsg 164 B hilang)".to_string())?;
         if ekey.len() != 72 {
-            return Err(format!("FairPlay ekey harus 72 byte (diterima {} byte)", ekey.len()));
+            return Err(format!(
+                "FairPlay ekey harus 72 byte (diterima {} byte)",
+                ekey.len()
+            ));
         }
-        ensure_loaded()?;
-        let dll = LOADED_DLL
-            .get()
-            .ok_or_else(|| "playfair.dll gagal dimuat".to_string())?;
-        let mut out = [0u8; 16];
-        unsafe {
-            (dll.decrypt)(keymsg.as_ptr(), ekey.as_ptr(), out.as_mut_ptr());
+        #[cfg(windows)]
+        {
+            ensure_loaded()?;
+            let dll = LOADED_DLL
+                .get()
+                .ok_or_else(|| "playfair.dll gagal dimuat".to_string())?;
+            let mut out = [0u8; 16];
+            unsafe {
+                (dll.decrypt)(keymsg.as_ptr(), ekey.as_ptr(), out.as_mut_ptr());
+            }
+            Ok(out)
         }
-        Ok(out)
-    }
-
-    #[cfg(not(windows))]
-    pub fn decrypt(&self, _ekey: &[u8]) -> Result<[u8; 16], String> {
-        Err("playfair.dll only supported on Windows".into())
+        #[cfg(not(windows))]
+        {
+            let mut out = [0u8; 16];
+            unsafe {
+                playfair_decrypt(keymsg.as_ptr(), ekey.as_ptr(), out.as_mut_ptr());
+            }
+            Ok(out)
+        }
     }
 }
 

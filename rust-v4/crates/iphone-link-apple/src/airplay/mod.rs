@@ -91,7 +91,31 @@ pub(crate) fn wait_tcp_readable(stream: &std::net::TcpStream, timeout_ms: u64) -
     rc > 0 && (pfd.revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)) != 0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn poll_raw_fds(fds: &[std::os::fd::RawFd], timeout_ms: u64) -> bool {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLPRI,
+            revents: 0,
+        })
+        .collect();
+    let timeout = timeout_ms.min(i32::MAX as u64) as i32;
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+    rc > 0
+        && pfds
+            .iter()
+            .any(|p| (p.revents & (libc::POLLIN | libc::POLLPRI | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_tcp_readable(stream: &std::net::TcpStream, timeout_ms: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    poll_raw_fds(&[stream.as_raw_fd()], timeout_ms)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub(crate) fn wait_tcp_readable(_stream: &std::net::TcpStream, timeout_ms: u64) -> bool {
     std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(10)));
     true
@@ -116,7 +140,13 @@ pub(crate) fn wait_udp_readable(sock: &std::net::UdpSocket, timeout_ms: u64) -> 
     rc > 0 && (pfd.revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)) != 0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_udp_readable(sock: &std::net::UdpSocket, timeout_ms: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    poll_raw_fds(&[sock.as_raw_fd()], timeout_ms)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub(crate) fn wait_udp_readable(_sock: &std::net::UdpSocket, timeout_ms: u64) -> bool {
     std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(10)));
     true
@@ -157,7 +187,17 @@ pub(crate) fn wait_two_udps_readable(
             .any(|p| (p.revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)) != 0)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_two_udps_readable(
+    sock_a: &std::net::UdpSocket,
+    sock_b: &std::net::UdpSocket,
+    timeout_ms: u64,
+) -> bool {
+    use std::os::fd::AsRawFd;
+    poll_raw_fds(&[sock_a.as_raw_fd(), sock_b.as_raw_fd()], timeout_ms)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub(crate) fn wait_two_udps_readable(
     _sock_a: &std::net::UdpSocket,
     _sock_b: &std::net::UdpSocket,
@@ -1405,7 +1445,7 @@ mod tests {
         let mut s1 = Dictionary::new();
         s1.insert("ekey".into(), Value::Data(ekey));
         s1.insert("eiv".into(), Value::Data(vec![0x77u8; 16]));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         let (code, s1_resp) = send_rtsp(
             &mut rtsp,
             "SETUP",
@@ -1430,7 +1470,7 @@ mod tests {
         st_desc.insert("streamConnectionID".into(), Value::from(stream_conn_id));
         let mut s2 = Dictionary::new();
         s2.insert("streams".into(), Value::Array(vec![Value::Dictionary(st_desc)]));
-        let s2_bp = plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap();
+        let s2_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap();
         let (code, s2_resp) = send_rtsp(
             &mut rtsp,
             "SETUP",
@@ -1736,7 +1776,7 @@ mod tests {
         let mut s1 = Dictionary::new();
         s1.insert("ekey".into(), Value::Data(ekey));
         s1.insert("eiv".into(), Value::Data(vec![0x66u8; 16]));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         assert_eq!(send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 4, Some("application/x-apple-binary-plist"), &s1_bp).0, 200);
 
         let stream_conn_id: u64 = 1_234_567_890_123;
@@ -1745,7 +1785,7 @@ mod tests {
         st_desc.insert("streamConnectionID".into(), Value::from(stream_conn_id));
         let mut s2 = Dictionary::new();
         s2.insert("streams".into(), Value::Array(vec![Value::Dictionary(st_desc)]));
-        let s2_bp = plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap();
+        let s2_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap();
         let (code, s2_resp) = send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 5, Some("application/x-apple-binary-plist"), &s2_bp);
         assert_eq!(code, 200);
         let s2_val = plist::from_bytes(&s2_resp).unwrap();
@@ -1863,7 +1903,7 @@ mod tests {
         let mut s1 = Dictionary::new();
         s1.insert("ekey".into(), Value::Data((0u8..72u8).collect()));
         s1.insert("eiv".into(), Value::Data(vec![0x55u8; 16]));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         let (code, s1_resp) = send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 3, Some("application/x-apple-binary-plist"), &s1_bp);
         assert_eq!(code, 200);
         let s1_val = plist::from_bytes(&s1_resp).unwrap();
@@ -1908,7 +1948,7 @@ mod tests {
         st_a.insert("type".into(), Value::from(96u64));
         let mut s2 = Dictionary::new();
         s2.insert("streams".into(), Value::Array(vec![Value::Dictionary(st_v), Value::Dictionary(st_a)]));
-        let s2_bp = plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap();
+        let s2_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap();
         assert_eq!(send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 4, Some("application/x-apple-binary-plist"), &s2_bp).0, 200);
         assert_eq!(send_rtsp(&mut rtsp, "RECORD", "rtsp://127.0.0.1/1", 5, None, &[]).0, 200);
         let (code, vol_body) = send_rtsp(&mut rtsp, "GET_PARAMETER", "rtsp://127.0.0.1/1", 6, Some("text/parameters"), b"volume\r\n");
@@ -1921,7 +1961,7 @@ mod tests {
         td_a.insert("type".into(), Value::from(96u64));
         let mut td = Dictionary::new();
         td.insert("streams".into(), Value::Array(vec![Value::Dictionary(td_a)]));
-        let td_bp = plist::to_bytes_bplist00(&Value::Dictionary(td)).unwrap();
+        let td_bp = crate::plist_to_bytes_binary(&Value::Dictionary(td)).unwrap();
         assert_eq!(send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 8, Some("application/x-apple-binary-plist"), &td_bp).0, 200);
 
         // Subsequent POST /feedback on the EXACT same RTSP TCP socket MUST still succeed (no Click-#1 drop!)
@@ -1975,7 +2015,7 @@ mod tests {
         let mut s1 = Dictionary::new();
         s1.insert("ekey".into(), Value::Data(ekey.clone()));
         s1.insert("eiv".into(), Value::Data(vec![0x55u8; 16]));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         assert_eq!(
             send_rtsp(
                 &mut rtsp,
@@ -1995,7 +2035,7 @@ mod tests {
         st_v.insert("streamConnectionID".into(), Value::from(conn_id));
         let mut s2 = Dictionary::new();
         s2.insert("streams".into(), Value::Array(vec![Value::Dictionary(st_v)]));
-        let s2_bp = plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap();
+        let s2_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap();
         let (code, s2_resp) = send_rtsp(
             &mut rtsp,
             "SETUP",
@@ -2371,7 +2411,7 @@ mod tests {
         let mut s1 = Dictionary::new();
         s1.insert("ekey".into(), Value::Data((0u8..72u8).collect()));
         s1.insert("eiv".into(), Value::Data(vec![0x77u8; 16]));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         assert_eq!(
             send_rtsp(&mut rtsp, "SETUP", "rtsp://198.51.100.33/99", 3, Some("application/x-apple-binary-plist"), &s1_bp).0,
             200
@@ -2383,7 +2423,7 @@ mod tests {
         st_v.insert("streamConnectionID".into(), Value::from(conn_id));
         let mut s2 = Dictionary::new();
         s2.insert("streams".into(), Value::Array(vec![Value::Dictionary(st_v)]));
-        let s2_bp = plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap();
+        let s2_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap();
         let (code, s2_resp) = send_rtsp(
             &mut rtsp,
             "SETUP",
@@ -2555,7 +2595,7 @@ mod tests {
             "rtsp://198.51.100.51/1",
             3,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap(),
         );
         assert_eq!(code, 200);
         let s1_d = plist::from_bytes(&s1_resp).unwrap().into_dictionary().unwrap();
@@ -2591,7 +2631,7 @@ mod tests {
             "rtsp://198.51.100.51/1",
             6,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s2v)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s2v)).unwrap(),
         );
         assert_eq!(code, 200);
         let video_port = plist::from_bytes(&s2v_resp)
@@ -2614,7 +2654,7 @@ mod tests {
             "rtsp://198.51.100.51/1",
             7,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s2a)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s2a)).unwrap(),
         );
         assert_eq!(code, 200);
         let s2a_st = plist::from_bytes(&s2a_resp)
@@ -2680,7 +2720,7 @@ mod tests {
                 "rtsp://198.51.100.51/1",
                 8,
                 Some("application/x-apple-binary-plist"),
-                &plist::to_bytes_bplist00(&Value::Dictionary(td_body)).unwrap(),
+                &crate::plist_to_bytes_binary(&Value::Dictionary(td_body)).unwrap(),
             )
             .0,
             200
@@ -2769,7 +2809,7 @@ mod tests {
             "rtsp://127.0.0.1/1",
             3,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap(),
         );
         assert_eq!(code, 200);
         let timing_port = plist::from_bytes(&s1_resp)
@@ -2850,7 +2890,7 @@ mod tests {
         s1.insert("ekey".into(), Value::Data((0u8..72u8).collect()));
         s1.insert("eiv".into(), Value::Data(vec![0x77u8; 16]));
         assert_eq!(
-            send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 3, Some("application/x-apple-binary-plist"), &plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap()).0,
+            send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 3, Some("application/x-apple-binary-plist"), &crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap()).0,
             200
         );
 
@@ -2866,7 +2906,7 @@ mod tests {
             "rtsp://127.0.0.1/1",
             4,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap(),
         );
         assert_eq!(code, 200);
         let data_port = plist::from_bytes(&s2_resp)
@@ -2922,7 +2962,7 @@ mod tests {
         assert!(st_run.contains("Streaming AirPlay H.264 (60fps)"), "st_run={st_run}");
 
         // Send full TEARDOWN ({} = 42B bplist00!) -> state must honestly transition back to waiting_airplay!
-        let empty_bp = plist::to_bytes_bplist00(&Value::Dictionary(Dictionary::new())).unwrap();
+        let empty_bp = crate::plist_to_bytes_binary(&Value::Dictionary(Dictionary::new())).unwrap();
         assert_eq!(empty_bp.len(), 42);
         assert_eq!(
             send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 5, Some("application/x-apple-binary-plist"), &empty_bp).0,
@@ -3069,7 +3109,7 @@ mod tests {
         s1.insert("timingProtocol".into(), Value::String("NTP".into()));
         s1.insert("timingPort".into(), Value::Integer(plist::Integer::Signed(peer_ntp_port as i64)));
         s1.insert("deviceID".into(), Value::String("SYNTH-HIDDEN-VALUE".into()));
-        let s1_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap();
+        let s1_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap();
         let (sc, body) = send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 5, Some("application/x-apple-binary-plist"), &s1_bp);
         assert_eq!(sc, 200);
         let resp_val = plist::from_bytes(&body).unwrap();
@@ -3116,7 +3156,7 @@ mod tests {
         s1u.insert("eiv".into(), Value::Data(vec![0x22u8; 16]));
         s1u.insert("timingProtocol".into(), Value::String("NTP".into()));
         s1u.insert("timingPort".into(), Value::Integer(plist::Integer::Unsigned(peer_ntp_port as u64)));
-        let s1u_bp = plist::to_bytes_bplist00(&Value::Dictionary(s1u)).unwrap();
+        let s1u_bp = crate::plist_to_bytes_binary(&Value::Dictionary(s1u)).unwrap();
         assert_eq!(send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 6, Some("application/x-apple-binary-plist"), &s1u_bp).0, 200);
 
         std::thread::sleep(Duration::from_millis(60));
@@ -3185,7 +3225,7 @@ mod tests {
             "rtsp://127.0.0.1/1",
             5,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap(),
         );
         let event_port = plist::from_bytes(&s1_body)
             .unwrap()
@@ -3218,7 +3258,7 @@ mod tests {
             "rtsp://127.0.0.1/1",
             6,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap(),
         );
         assert_eq!(sc2, 200);
         let s2_val = plist::from_bytes(&s2_body).unwrap();
@@ -3282,7 +3322,7 @@ mod tests {
         let mut td96 = Dictionary::new();
         td96.insert("streams".into(), Value::Array(vec![Value::Dictionary(td96_s)]));
         assert_eq!(
-            send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 14, Some("application/x-apple-binary-plist"), &plist::to_bytes_bplist00(&Value::Dictionary(td96)).unwrap()).0,
+            send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 14, Some("application/x-apple-binary-plist"), &crate::plist_to_bytes_binary(&Value::Dictionary(td96)).unwrap()).0,
             200
         );
         assert_eq!(send_rtsp(&mut rtsp, "POST", "/feedback", 15, None, &[]).0, 200);
@@ -3290,7 +3330,7 @@ mod tests {
         assert_eq!(get_airplay_trace_counters().feedback_count, 4);
 
         // Full TEARDOWN {} -> teardownCount == 2
-        let empty_td = plist::to_bytes_bplist00(&Value::Dictionary(Dictionary::new())).unwrap();
+        let empty_td = crate::plist_to_bytes_binary(&Value::Dictionary(Dictionary::new())).unwrap();
         assert_eq!(
             send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 16, Some("application/x-apple-binary-plist"), &empty_td).0,
             200
@@ -3445,7 +3485,7 @@ mod tests {
         s1.insert("eiv".into(), Value::Data(eiv.to_vec()));
         s1.insert("timingPort".into(), Value::from(0u64));
         assert_eq!(
-            send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 5, Some("application/x-apple-binary-plist"), &plist::to_bytes_bplist00(&Value::Dictionary(s1)).unwrap()).0,
+            send_rtsp(&mut rtsp, "SETUP", "rtsp://127.0.0.1/1", 5, Some("application/x-apple-binary-plist"), &crate::plist_to_bytes_binary(&Value::Dictionary(s1)).unwrap()).0,
             200
         );
 
@@ -3466,7 +3506,7 @@ mod tests {
             "rtsp://127.0.0.1/1",
             6,
             Some("application/x-apple-binary-plist"),
-            &plist::to_bytes_bplist00(&Value::Dictionary(s2)).unwrap(),
+            &crate::plist_to_bytes_binary(&Value::Dictionary(s2)).unwrap(),
         );
         assert_eq!(sc2, 200);
         let s2_val = plist::from_bytes(&s2_body).unwrap();
@@ -3536,7 +3576,7 @@ mod tests {
         let mut td96 = Dictionary::new();
         td96.insert("streams".into(), Value::Array(vec![Value::Dictionary(td96_s)]));
         assert_eq!(
-            send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 8, Some("application/x-apple-binary-plist"), &plist::to_bytes_bplist00(&Value::Dictionary(td96)).unwrap()).0,
+            send_rtsp(&mut rtsp, "TEARDOWN", "rtsp://127.0.0.1/1", 8, Some("application/x-apple-binary-plist"), &crate::plist_to_bytes_binary(&Value::Dictionary(td96)).unwrap()).0,
             200
         );
         assert!(!get_airplay_audio_snapshot().active, "TEARDOWN type=96 must cleanly deactivate AirPlay audio!");

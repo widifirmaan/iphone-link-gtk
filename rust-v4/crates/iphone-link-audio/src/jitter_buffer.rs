@@ -25,11 +25,26 @@ pub struct AdaptiveAudioBuffer {
 impl AdaptiveAudioBuffer {
     /// Initialize a new audio buffer with the given latency preset.
     pub fn new(preset: AudioBufferPreset) -> Self {
+        Self::new_with_format(preset, DEFAULT_SAMPLE_RATE, STEREO_CHANNELS)
+    }
+
+    /// Initialize a buffer with a source PCM format. A zero rate or channel count uses defaults.
+    pub fn new_with_format(preset: AudioBufferPreset, sample_rate: u32, channels: usize) -> Self {
+        let sample_rate = if sample_rate == 0 {
+            DEFAULT_SAMPLE_RATE
+        } else {
+            sample_rate
+        };
+        let channels = if channels == 0 {
+            STEREO_CHANNELS
+        } else {
+            channels
+        };
         Self {
             queue: VecDeque::with_capacity(48000),
             preset,
-            sample_rate: DEFAULT_SAMPLE_RATE,
-            channels: STEREO_CHANNELS,
+            sample_rate,
+            channels,
             volume_percent: 100,
             lip_sync_offset_ms: 0,
             underrun_count: 0,
@@ -262,5 +277,12 @@ mod tests {
 
         buf.set_lip_sync_offset_ms(-400);
         assert_eq!(buf.lip_sync_offset_ms(), MIN_LIP_SYNC_OFFSET_MS);
+    }
+
+    #[test]
+    fn buffer_capacity_uses_configured_pcm_format() {
+        let buffer = AdaptiveAudioBuffer::new_with_format(AudioBufferPreset::Low, 44_100, 2);
+
+        assert_eq!(buffer.target_samples(), 2_646);
     }
 }
