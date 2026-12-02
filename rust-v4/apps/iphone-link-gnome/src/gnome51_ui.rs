@@ -608,43 +608,6 @@ pub fn build_action_strip_row(widgets: &[&gtk::Widget], max_per_line: u32) -> ad
         .build()
 }
 
-/// Builds the GNOME 51 primary hamburger `gio::Menu` attached to the headerbar.
-pub fn build_primary_menu_model(lang_en: bool) -> gtk::gio::Menu {
-    let root = gtk::gio::Menu::new();
-
-    let tools_sec = gtk::gio::Menu::new();
-    tools_sec.append(
-        Some(if lang_en { "Preferences" } else { "Pengaturan" }),
-        Some("win.preferences"),
-    );
-    tools_sec.append(
-        Some(if lang_en {
-            "Keyboard Shortcuts"
-        } else {
-            "Pintasan Keyboard"
-        }),
-        Some("win.shortcuts"),
-    );
-    root.append_section(None, &tools_sec);
-
-    let app_sec = gtk::gio::Menu::new();
-    app_sec.append(
-        Some(if lang_en {
-            "About iPhone Link"
-        } else {
-            "Tentang iPhone Link"
-        }),
-        Some("win.about"),
-    );
-    app_sec.append(
-        Some(if lang_en { "Quit" } else { "Keluar" }),
-        Some("win.quit"),
-    );
-    root.append_section(None, &app_sec);
-
-    root
-}
-
 /// Presents native Libadwaita 1.5+ `adw::AboutDialog`.
 pub fn present_about_dialog(
     parent: &adw::ApplicationWindow,

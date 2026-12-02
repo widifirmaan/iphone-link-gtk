@@ -381,9 +381,8 @@ fn build_ui(app: &adw::Application) {
     content_header.pack_start(&header_status_box);
 
     let primary_menu_btn = gtk::MenuButton::builder()
-        .icon_name("open-menu-symbolic")
-        .tooltip_text("Main Menu")
-        .menu_model(&gnome51_ui::build_primary_menu_model(lang_en_flag.get()))
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Menu & controls")
         .build();
     primary_menu_btn.add_css_class("flat");
     content_header.pack_end(&primary_menu_btn);
@@ -402,14 +401,6 @@ fn build_ui(app: &adw::Application) {
     pathbar_box.append(&usb_toggle);
     pathbar_box.append(&wifi_toggle);
     content_header.pack_end(&pathbar_box);
-
-    let more_stage_btn = gtk::MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .tooltip_text("More stage & hardware controls")
-        .visible(false)
-        .build();
-    more_stage_btn.add_css_class("flat");
-    content_header.pack_end(&more_stage_btn);
 
     // Hardware stage actions placed cleanly in bottom icon bar & More popover
     let restart_mirror_btn = gtk::Button::with_label("Restart");
@@ -734,8 +725,38 @@ fn build_ui(app: &adw::Application) {
     }
     more_stage_box.append(&more_hw_grid);
     more_stage_box.append(&stealth_quick_btn);
-    let more_stage_popover = gtk::Popover::builder().child(&more_stage_box).build();
-    more_stage_btn.set_popover(Some(&more_stage_popover));
+    let more_controls_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    more_controls_section.append(&more_stage_box);
+    more_controls_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    more_controls_section.set_visible(false);
+
+    let build_menu_action_btn = |title: &str| -> (gtk::Button, gtk::Label) {
+        let lbl = gtk::Label::new(Some(title));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        let btn = gtk::Button::builder().child(&lbl).build();
+        btn.add_css_class("flat");
+        (btn, lbl)
+    };
+    let (menu_prefs_btn, menu_prefs_lbl) = build_menu_action_btn("Preferences");
+    let (menu_shortcuts_btn, menu_shortcuts_lbl) = build_menu_action_btn("Keyboard Shortcuts");
+    let (menu_about_btn, menu_about_lbl) = build_menu_action_btn("About iPhone Link");
+    let (menu_quit_btn, menu_quit_lbl) = build_menu_action_btn("Quit");
+
+    let unified_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    unified_menu_box.set_margin_start(6);
+    unified_menu_box.set_margin_end(6);
+    unified_menu_box.set_margin_top(6);
+    unified_menu_box.set_margin_bottom(6);
+    unified_menu_box.append(&more_controls_section);
+    unified_menu_box.append(&menu_prefs_btn);
+    unified_menu_box.append(&menu_shortcuts_btn);
+    unified_menu_box.append(&menu_about_btn);
+    unified_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    unified_menu_box.append(&menu_quit_btn);
+
+    let unified_popover = gtk::Popover::builder().child(&unified_menu_box).build();
+    primary_menu_btn.set_popover(Some(&unified_popover));
 
     // Mirror status syncs cleanly to the single bottom bar instead of creating a duplicate footer
     let mirror_status = gtk::Label::new(Some("Mirroring is idle."));
@@ -1105,7 +1126,6 @@ fn build_ui(app: &adw::Application) {
         let header_status = header_status_box.clone();
         let stop_btn = stop_mirror.clone();
         let refresh_btn = refresh_devices_btn.clone();
-        let more_btn = more_stage_btn.clone();
         let pathbar = pathbar_box.clone();
         let menu_btn = primary_menu_btn.clone();
         let mirror_active = mirror_active_flag.clone();
@@ -1118,14 +1138,12 @@ fn build_ui(app: &adw::Application) {
             if on_settings {
                 stop_btn.set_visible(false);
                 refresh_btn.set_visible(false);
-                more_btn.set_visible(false);
                 pathbar.set_visible(false);
                 content_title.set_title(gnome51_ui::page_title("settings", lang.get()));
             } else {
                 let active = mirror_active.get();
                 stop_btn.set_visible(active);
                 refresh_btn.set_visible(!active);
-                more_btn.set_visible(active);
                 pathbar.set_visible(!active);
                 content_title.set_title("");
             }
@@ -1149,13 +1167,21 @@ fn build_ui(app: &adw::Application) {
         })
     };
 
-    // Window SimpleActions backing the GNOME 51 hamburger menu
+    // Window SimpleActions & unified menu button bindings
     {
         let action_prefs = gtk::gio::SimpleAction::new("preferences", None);
         action_prefs.connect_activate({
             let switch = switch_page.clone();
             move |_, _| {
                 switch("settings");
+            }
+        });
+        menu_prefs_btn.connect_clicked({
+            let pop = unified_popover.clone();
+            let act = action_prefs.clone();
+            move |_| {
+                pop.popdown();
+                act.activate(None);
             }
         });
         window.add_action(&action_prefs);
@@ -1166,6 +1192,14 @@ fn build_ui(app: &adw::Application) {
             let lang = lang_en_flag.clone();
             move |_, _| {
                 gnome51_ui::present_shortcuts_dialog(&win, lang.get());
+            }
+        });
+        menu_shortcuts_btn.connect_clicked({
+            let pop = unified_popover.clone();
+            let act = action_shortcuts.clone();
+            move |_| {
+                pop.popdown();
+                act.activate(None);
             }
         });
         window.add_action(&action_shortcuts);
@@ -1183,6 +1217,14 @@ fn build_ui(app: &adw::Application) {
                 );
             }
         });
+        menu_about_btn.connect_clicked({
+            let pop = unified_popover.clone();
+            let act = action_about.clone();
+            move |_| {
+                pop.popdown();
+                act.activate(None);
+            }
+        });
         window.add_action(&action_about);
 
         let action_quit = gtk::gio::SimpleAction::new("quit", None);
@@ -1192,6 +1234,14 @@ fn build_ui(app: &adw::Application) {
             move |_, _| {
                 quitting.set(true);
                 win.close();
+            }
+        });
+        menu_quit_btn.connect_clicked({
+            let pop = unified_popover.clone();
+            let act = action_quit.clone();
+            move |_| {
+                pop.popdown();
+                act.activate(None);
             }
         });
         window.add_action(&action_quit);
@@ -1256,10 +1306,13 @@ fn build_ui(app: &adw::Application) {
         let content_title = content_title.clone();
         let back_to_mirror_btn = back_to_mirror_btn.clone();
         let primary_menu_btn = primary_menu_btn.clone();
+        let menu_prefs_lbl = menu_prefs_lbl.clone();
+        let menu_shortcuts_lbl = menu_shortcuts_lbl.clone();
+        let menu_about_lbl = menu_about_lbl.clone();
+        let menu_quit_lbl = menu_quit_lbl.clone();
         let fullscreen_btn = fullscreen_btn.clone();
         let rotate_cycle_btn = rotate_cycle_btn.clone();
         let quick_mute_btn = quick_mute_btn.clone();
-        let more_stage_btn = more_stage_btn.clone();
         let landscape_btn = landscape_btn.clone();
         let status_page = status_page.clone();
         let devices_group = devices_group.clone();
@@ -1360,11 +1413,22 @@ fn build_ui(app: &adw::Application) {
             } else {
                 "Kembali ke Layar"
             }));
-            primary_menu_btn.set_menu_model(Some(&gnome51_ui::build_primary_menu_model(en)));
-            primary_menu_btn.set_tooltip_text(Some(if en {
-                "Main Menu"
+            menu_prefs_lbl.set_label(if en { "Preferences" } else { "Pengaturan" });
+            menu_shortcuts_lbl.set_label(if en {
+                "Keyboard Shortcuts"
             } else {
-                "Menu Utama"
+                "Pintasan Keyboard"
+            });
+            menu_about_lbl.set_label(if en {
+                "About iPhone Link"
+            } else {
+                "Tentang iPhone Link"
+            });
+            menu_quit_lbl.set_label(if en { "Quit" } else { "Keluar" });
+            primary_menu_btn.set_tooltip_text(Some(if en {
+                "Menu & controls"
+            } else {
+                "Menu & kontrol"
             }));
             fullscreen_btn.set_tooltip_text(Some(if en {
                 "Toggle fullscreen (F11)"
@@ -1385,11 +1449,6 @@ fn build_ui(app: &adw::Application) {
                 "Toggle landscape orientation (Alt+H)"
             } else {
                 "Mode lanskap (Alt+H)"
-            }));
-            more_stage_btn.set_tooltip_text(Some(if en {
-                "More stage & hardware controls"
-            } else {
-                "Kontrol layar & perangkat lainnya"
             }));
 
             if en {
@@ -2634,7 +2693,7 @@ fn build_ui(app: &adw::Application) {
                 sidebar_status_dot,
                 stop_mirror.clone(),
                 refresh_devices_btn.clone(),
-                more_stage_btn.clone(),
+                more_controls_section.clone(),
                 restart_mirror_btn.clone(),
                 views.clone(),
                 pathbar_box.clone(),
@@ -3663,7 +3722,7 @@ fn attach_mirror_updates(
     sidebar_dot: gtk::Box,
     stop_button: gtk::Button,
     refresh_button: gtk::Button,
-    more_stage_button: gtk::MenuButton,
+    more_controls_section: gtk::Box,
     restart_button: gtk::Button,
     views: gtk::Stack,
     pathbar_box: gtk::Box,
@@ -3778,7 +3837,7 @@ fn attach_mirror_updates(
                     stop_button.set_sensitive(true);
                     stop_button.set_visible(on_mirror);
                     refresh_button.set_visible(false);
-                    more_stage_button.set_visible(on_mirror);
+                    more_controls_section.set_visible(true);
                     pathbar_box.set_visible(false);
                     restart_button.set_sensitive(true);
                     discovery_box.set_visible(false);
@@ -3853,7 +3912,7 @@ fn attach_mirror_updates(
                     stop_button.set_sensitive(false);
                     stop_button.set_visible(false);
                     refresh_button.set_visible(on_mirror);
-                    more_stage_button.set_visible(false);
+                    more_controls_section.set_visible(false);
                     pathbar_box.set_visible(on_mirror);
                     restart_button.set_sensitive(false);
                     stage_aspect.set_visible(false);
@@ -3929,7 +3988,7 @@ fn attach_mirror_updates(
                     stop_button.set_sensitive(false);
                     stop_button.set_visible(false);
                     refresh_button.set_visible(on_mirror);
-                    more_stage_button.set_visible(false);
+                    more_controls_section.set_visible(false);
                     pathbar_box.set_visible(on_mirror);
                     stage_aspect.set_visible(false);
                     stage_aspect.set_ratio(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO as f32);
