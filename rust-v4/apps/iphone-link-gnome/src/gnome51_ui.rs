@@ -128,28 +128,36 @@ window.gnome51-window .gnome51-pathbar {
     padding: 3px;
 }
 
-window.gnome51-window .gnome51-pathbar toggle {
-    min-height: 26px;
-    min-width: 50px;
-    padding: 0 12px;
+window.gnome51-window .gnome51-pathbar button.toggle {
+    min-height: 28px;
+    min-width: 56px;
+    padding: 0 14px;
     margin: 0;
     border-radius: 7px;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
     border: none;
     outline: none;
     box-shadow: none;
     background-image: none;
     background-color: transparent;
+    color: color-mix(in srgb, var(--window-fg-color, @window_fg_color) 62%, transparent);
+    transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
-window.gnome51-window .gnome51-pathbar toggle:checked {
+window.gnome51-window .gnome51-pathbar button.toggle:hover:not(:checked) {
+    background-color: color-mix(in srgb, var(--window-fg-color, @window_fg_color) 5%, transparent);
+    color: var(--window-fg-color, @window_fg_color);
+}
+
+window.gnome51-window .gnome51-pathbar button.toggle:checked {
     background-color: var(--view-bg-color, @view_bg_color);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    color: var(--window-fg-color, @window_fg_color);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
 }
 
 window.gnome51-window .gnome51-transport-tabs {
-    background-color: color-mix(in srgb, var(--window-fg-color, @window_fg_color) 7%, transparent);
+    background-color: color-mix(in srgb, var(--window-fg-color, @window_fg_color) 8%, transparent);
     border-radius: 12px;
     padding: 4px;
 }
@@ -160,7 +168,7 @@ window.gnome51-window .gnome51-transport-tabs .gnome51-pathbar {
     border-radius: 9px;
 }
 
-window.gnome51-window .gnome51-transport-tabs .gnome51-pathbar toggle {
+window.gnome51-window .gnome51-transport-tabs .gnome51-pathbar button.toggle {
     min-height: 32px;
     border-radius: 9px;
     font-size: 13px;
@@ -246,7 +254,7 @@ pub fn install_gnome51_css() {
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
     );
 }
 

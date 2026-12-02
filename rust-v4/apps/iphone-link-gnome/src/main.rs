@@ -548,6 +548,7 @@ fn build_ui(app: &adw::Application) {
     let quick_connect_group = adw::PreferencesGroup::builder()
         .title(escape_adw("Wireless Setup"))
         .build();
+    quick_connect_group.set_visible(app_settings.borrow().transport == "wifi");
 
     let wifi_tools_row = adw::ActionRow::builder()
         .title("Wi-Fi Pairing")
@@ -2682,11 +2683,20 @@ fn build_ui(app: &adw::Application) {
                 let persist = persist_settings.clone();
                 let tx = scan_commands_tx.clone();
                 let rerender = rerender_scan_tabs.clone();
+                let wireless_grp = quick_connect_group.clone();
+                let status_lbl = status_message.clone();
+                let en_flag = lang_en_flag.clone();
                 move |btn| {
                     if btn.is_active() {
                         *active_tr.borrow_mut() = "usb".to_string();
                         settings.borrow_mut().transport = "usb".to_string();
                         persist();
+                        wireless_grp.set_visible(false);
+                        status_lbl.set_label(if en_flag.get() {
+                            "USB tab selected. Checking USB devices..."
+                        } else {
+                            "Tab USB dipilih. Memeriksa perangkat USB..."
+                        });
                         if let Some(ref f) = *rerender.borrow() {
                             f();
                         }
@@ -2700,11 +2710,20 @@ fn build_ui(app: &adw::Application) {
                 let persist = persist_settings.clone();
                 let tx = scan_commands_tx.clone();
                 let rerender = rerender_scan_tabs.clone();
+                let wireless_grp = quick_connect_group.clone();
+                let status_lbl = status_message.clone();
+                let en_flag = lang_en_flag.clone();
                 move |btn| {
                     if btn.is_active() {
                         *active_tr.borrow_mut() = "wifi".to_string();
                         settings.borrow_mut().transport = "wifi".to_string();
                         persist();
+                        wireless_grp.set_visible(true);
+                        status_lbl.set_label(if en_flag.get() {
+                            "Wi-Fi tab selected. Scanning LAN devices..."
+                        } else {
+                            "Tab Wi-Fi dipilih. Memindai perangkat LAN..."
+                        });
                         if let Some(ref f) = *rerender.borrow() {
                             f();
                         }
@@ -4177,6 +4196,11 @@ fn attach_scan_updates(
             };
             let en = lang_en.get();
             let wifi_tab = active_transport.borrow().as_str() == "wifi";
+            status_page.set_icon_name(Some(if wifi_tab {
+                "network-wireless-symbolic"
+            } else {
+                "phone-symbolic"
+            }));
             match update {
                 Ok((devices, Some(usbmux_err))) if devices.is_empty() => {
                     wizard_hub.update_devices(Vec::new());
