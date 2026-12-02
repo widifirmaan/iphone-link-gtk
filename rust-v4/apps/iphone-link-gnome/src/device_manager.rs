@@ -20,7 +20,8 @@ pub struct WizardDeviceInfo {
 #[derive(Clone, Default)]
 pub struct DeviceWizardHub {
     devices: Rc<RefCell<Vec<WizardDeviceInfo>>>,
-    listeners: Rc<RefCell<Vec<(u64, Rc<dyn Fn(&[WizardDeviceInfo])>)>>>,
+    wifi_outcome: Rc<RefCell<Option<(bool, String)>>>,
+    listeners: Rc<RefCell<Vec<(u64, Rc<dyn Fn(&[WizardDeviceInfo], Option<&(bool, String)>)>)>>>,
     next_id: Rc<Cell<u64>>,
 }
 
@@ -31,7 +32,21 @@ impl DeviceWizardHub {
 
     pub fn update_devices(&self, next: Vec<WizardDeviceInfo>) {
         *self.devices.borrow_mut() = next;
-        let current = self.devices.borrow();
+        self.notify_all();
+    }
+
+    pub fn clear_wifi_setup_result(&self) {
+        *self.wifi_outcome.borrow_mut() = None;
+    }
+
+    pub fn notify_wifi_setup_result(&self, ok: bool, msg: String) {
+        *self.wifi_outcome.borrow_mut() = Some((ok, msg));
+        self.notify_all();
+    }
+
+    fn notify_all(&self) {
+        let current = self.devices.borrow().clone();
+        let outcome = self.wifi_outcome.borrow().clone();
         let active_listeners: Vec<_> = self
             .listeners
             .borrow()
@@ -39,22 +54,25 @@ impl DeviceWizardHub {
             .map(|(_, cb)| cb.clone())
             .collect();
         for cb in active_listeners {
-            cb(&current);
+            cb(&current, outcome.as_ref());
         }
     }
 
-    pub fn snapshot(&self) -> Vec<WizardDeviceInfo> {
-        self.devices.borrow().clone()
+    pub fn snapshot(&self) -> (Vec<WizardDeviceInfo>, Option<(bool, String)>) {
+        (self.devices.borrow().clone(), self.wifi_outcome.borrow().clone())
     }
 
-    fn subscribe(&self, cb: Rc<dyn Fn(&[WizardDeviceInfo])>) -> u64 {
+    pub fn subscribe(
+        &self,
+        cb: Rc<dyn Fn(&[WizardDeviceInfo], Option<&(bool, String)>)>,
+    ) -> u64 {
         let id = self.next_id.get().wrapping_add(1);
         self.next_id.set(id);
         self.listeners.borrow_mut().push((id, cb));
         id
     }
 
-    fn unsubscribe(&self, id: u64) {
+    pub fn unsubscribe(&self, id: u64) {
         self.listeners.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
     }
 }
@@ -307,7 +325,9 @@ pub fn open_add_device_wizard(
     let active_device: Rc<RefCell<Option<WizardDeviceInfo>>> = Rc::new(RefCell::new(None));
     let pairing_in_flight = Rc::new(Cell::new(false));
 
-    let sync_wizard_ui: Rc<dyn Fn(&[WizardDeviceInfo])> = {
+    hub.clear_wifi_setup_result();
+
+    let sync_wizard_ui: Rc<dyn Fn(&[WizardDeviceInfo], Option<&(bool, String)>)> = {
         let active_dev = active_device.clone();
         let pairing_busy = pairing_in_flight.clone();
         let usb_row = usb_status_row.clone();
@@ -319,7 +339,7 @@ pub fn open_add_device_wizard(
         let wifi_pair = wifi_pair_btn.clone();
         let wifi_skip = wifi_skip_btn.clone();
         let done_sp = done_status.clone();
-        Rc::new(move |list: &[WizardDeviceInfo]| {
+        Rc::new(move |list: &[WizardDeviceInfo], wifi_outcome: Option<&(bool, String)>| {
             let chosen = list
                 .iter()
                 .find(|d| d.connection == "USB" && d.paired)
@@ -400,6 +420,15 @@ pub fn open_add_device_wizard(
                     wifi_pair.set_label(tr(en, "Refresh Wi-Fi", "Perbarui Wi-Fi"));
                     wifi_pair.set_sensitive(dev.connection == "USB" && dev.paired);
                     wifi_skip.set_label(tr(en, "Continue", "Lanjutkan"));
+                } else if let Some((false, err_msg)) = wifi_outcome {
+                    pairing_busy.set(false);
+                    wifi_spin.set_visible(false);
+                    wifi_icon.set_icon_name(Some("dialog-warning-symbolic"));
+                    wifi_row.set_title(tr(en, "Wi-Fi pairing failed", "Pairing Wi-Fi gagal"));
+                    wifi_row.set_subtitle(&gtk::glib::markup_escape_text(err_msg));
+                    wifi_pair.set_label(tr(en, "Retry Wi-Fi Pairing", "Coba Ulang Wi-Fi"));
+                    wifi_pair.set_sensitive(dev.connection == "USB" && dev.paired);
+                    wifi_skip.set_label(tr(en, "Skip", "Lewati"));
                 } else if pairing_busy.get() {
                     wifi_spin.set_visible(true);
                     wifi_row.set_title(tr(
@@ -442,12 +471,19 @@ pub fn open_add_device_wizard(
                         .map(|ip| format!(" · Wi-Fi {ip}"))
                         .unwrap_or_default()
                 )));
+            } else if let Some((false, err_msg)) = wifi_outcome {
+                pairing_busy.set(false);
+                wifi_spin.set_visible(false);
+                wifi_icon.set_icon_name(Some("dialog-warning-symbolic"));
+                wifi_row.set_title(tr(en, "Wi-Fi pairing failed", "Pairing Wi-Fi gagal"));
+                wifi_row.set_subtitle(&gtk::glib::markup_escape_text(err_msg));
+                wifi_pair.set_sensitive(false);
             }
         })
     };
 
-    let initial_snapshot = hub.snapshot();
-    sync_wizard_ui(&initial_snapshot);
+    let (initial_snapshot, initial_outcome) = hub.snapshot();
+    sync_wizard_ui(&initial_snapshot, initial_outcome.as_ref());
     let sub_id = hub.subscribe(sync_wizard_ui.clone());
 
     let set_step = {
@@ -509,8 +545,10 @@ pub fn open_add_device_wizard(
             if udid.is_empty() {
                 return;
             }
+            hub_ref.clear_wifi_setup_result();
             busy.set(true);
-            sync(&hub_ref.snapshot());
+            let (snap, outcome) = hub_ref.snapshot();
+            sync(&snap, outcome.as_ref());
             on_setup_wifi(udid);
         }
     });

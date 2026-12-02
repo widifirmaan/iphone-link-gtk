@@ -2788,6 +2788,7 @@ fn build_ui(app: &adw::Application) {
                 input_router.clone(),
                 mirror_commands_tx.clone(),
                 scan_commands_tx.clone(),
+                wizard_hub.clone(),
             );
         }
         Err(error) => {
@@ -4115,6 +4116,7 @@ fn attach_mirror_updates(
     input_router: Arc<native_input::NativeInputRouter>,
     mirror_commands: Sender<MirrorCommand>,
     scan_commands: Sender<ScanCommand>,
+    wizard_hub: device_manager::DeviceWizardHub,
 ) {
     let mut mirror_active = false;
     let mut first_frame_seen = false;
@@ -4340,12 +4342,14 @@ fn attach_mirror_updates(
                     preserve_error_message = false;
                     mirror_status.set_label(&status);
                     message.set_label(&status);
+                    wizard_hub.notify_wifi_setup_result(true, status);
                     let _ = scan_commands.send(ScanCommand::ScanWifi);
                 }
                 MirrorUpdate::Error(error) => {
                     preserve_error_message = true;
                     mirror_status.set_label(&error);
                     message.set_label(&error);
+                    wizard_hub.notify_wifi_setup_result(false, error);
                 }
                 MirrorUpdate::Failed(error) => {
                     if let Some(prev) = auto_connect_cancel.take() {
@@ -4407,6 +4411,7 @@ fn attach_mirror_updates(
                     telemetry_pill.set_label("Error");
                     mirror_status.set_label(&error);
                     message.set_label(&error);
+                    wizard_hub.notify_wifi_setup_result(false, error);
                 }
             }
         }
@@ -5684,8 +5689,13 @@ mod tests {
         assert!(*lock_after_err.borrow());
     }
 
+    static WIFI_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn forget_device_removes_pairing_record_and_wifi_state() {
+        let _env_guard = WIFI_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "iphone_link_forget_test_{}_{:?}",
             std::process::id(),
@@ -5761,5 +5771,293 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_device_rejects_invalid_and_traversal_udids() {
+        for bad in ["", "   ", "../etc", "foo/bar", "foo\\bar", "abc..def"] {
+            assert!(
+                iphone_link_apple::wifi::forget_device(bad).is_err(),
+                "expected invalid UDID '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_forget_device_and_wifi_state_updates_preserve_consistency() {
+        let _env_guard = WIFI_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "iphone_link_race_wifi_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let pairing_dir = dir.join("pairing");
+        let state_path = dir.join("wifi_state.json");
+        std::fs::create_dir_all(&pairing_dir).unwrap();
+
+        let prev_p = std::env::var_os("IPHONE_LINK_PAIRING_DIR");
+        let prev_s = std::env::var_os("IPHONE_LINK_WIFI_STATE_PATH");
+        unsafe {
+            std::env::set_var("IPHONE_LINK_PAIRING_DIR", &pairing_dir);
+            std::env::set_var("IPHONE_LINK_WIFI_STATE_PATH", &state_path);
+        }
+
+        let anchor_udid = "00008140-ANCHOR000";
+        let churn_udids = [
+            "00008140-CHURN001",
+            "00008140-CHURN002",
+            "00008140-CHURN003",
+        ];
+        iphone_link_apple::wifi::save_remote_record(
+            anchor_udid,
+            &[9u8; 16],
+            &[8u8; 32],
+            &[7u8; 32],
+        )
+        .unwrap();
+        iphone_link_apple::wifi::update_device_wifi_state(
+            anchor_udid,
+            Some(true),
+            Some("192.168.10.20"),
+            false,
+            None,
+            Some("Anchor iPhone"),
+            true,
+            true,
+            None,
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let b = barrier.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..40usize {
+                    let target = churn_udids[(tid + iter) % churn_udids.len()];
+                    match tid % 3 {
+                        0 => {
+                            let _ = iphone_link_apple::wifi::save_remote_record(
+                                target,
+                                &[1u8; 16],
+                                &[2u8; 32],
+                                &[3u8; 32],
+                            );
+                            let _ = iphone_link_apple::wifi::forget_device(target);
+                        }
+                        1 => {
+                            iphone_link_apple::wifi::update_device_wifi_state(
+                                target,
+                                Some(true),
+                                Some("192.168.10.99"),
+                                false,
+                                None,
+                                Some("Churn"),
+                                true,
+                                false,
+                                None,
+                            );
+                            iphone_link_apple::wifi::update_device_full_metadata(
+                                anchor_udid,
+                                Some("Anchor iPhone"),
+                                Some("iPhone17,1"),
+                                None,
+                                Some("27.0"),
+                                None,
+                                Some("192.168.10.20"),
+                                Some(iter as u64 + 1),
+                                Some(true),
+                            );
+                        }
+                        _ => {
+                            let st = iphone_link_apple::wifi::load_wifi_state_value();
+                            assert!(
+                                st.get("devices")
+                                    .and_then(|v| v.as_object())
+                                    .is_some_and(|m| m.contains_key(anchor_udid)),
+                                "anchor device missing during concurrent state churn (iter={iter})"
+                            );
+                            let _ = iphone_link_apple::wifi::all_records();
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for u in churn_udids {
+            iphone_link_apple::wifi::forget_device(u).unwrap();
+            assert!(!iphone_link_apple::wifi::has_remote_record(u));
+        }
+        assert!(iphone_link_apple::wifi::has_remote_record(anchor_udid));
+        let final_state = iphone_link_apple::wifi::load_wifi_state_value();
+        let devs = final_state
+            .get("devices")
+            .and_then(|v| v.as_object())
+            .unwrap();
+        assert!(devs.contains_key(anchor_udid));
+        for u in churn_udids {
+            assert!(!devs.contains_key(u));
+        }
+
+        unsafe {
+            match prev_p {
+                Some(v) => std::env::set_var("IPHONE_LINK_PAIRING_DIR", v),
+                None => std::env::remove_var("IPHONE_LINK_PAIRING_DIR"),
+            }
+            match prev_s {
+                Some(v) => std::env::set_var("IPHONE_LINK_WIFI_STATE_PATH", v),
+                None => std::env::remove_var("IPHONE_LINK_WIFI_STATE_PATH"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_frame_pool_and_tiled_rotation_stress() {
+        let pool = new_frame_buffer_pool();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let pool = pool.clone();
+            let b = barrier.clone();
+            handles.push(thread::spawn(move || {
+                let src = DecodedVideoFrame {
+                    width: 120,
+                    height: 80,
+                    stride: 120 * 4,
+                    bgra: vec![(tid as u8).wrapping_add(17); 120 * 80 * 4],
+                };
+                b.wait();
+                for iter in 0..40usize {
+                    let rot = match (tid + iter) % 4 {
+                        0 => 0,
+                        1 => 90,
+                        2 => 180,
+                        _ => 270,
+                    };
+                    if let Some(out) = video_stage::transform_bgra_frame_with_pool(
+                        &src,
+                        2,
+                        2,
+                        2,
+                        2,
+                        rot,
+                        Some(&pool),
+                    ) {
+                        assert!(out.width > 0 && out.height > 0);
+                        assert_eq!(out.stride, (out.width as usize) * 4);
+                        assert_eq!(out.bgra.len(), out.stride * (out.height as usize));
+                        assert_eq!(out.bgra[0], (tid as u8).wrapping_add(17));
+                        recycle_pooled_buffer(&pool, out.bgra);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cached = pool.lock().unwrap().len();
+        assert!(cached <= 4, "frame pool exceeded bounded capacity: {cached}");
+    }
+
+    #[test]
+    fn concurrent_tokio_notify_flush_barrier_never_misses_wakeups() {
+        use std::sync::atomic::AtomicU64;
+
+        let req = Arc::new(AtomicU64::new(0));
+        let ack = Arc::new(AtomicU64::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let pump_req = req.clone();
+        let pump_ack = ack.clone();
+        let pump_notify = notify.clone();
+        let pump_stop = stop.clone();
+
+        let pump = thread::spawn(move || {
+            while !pump_stop.load(Ordering::Relaxed) {
+                let snap = pump_req.load(Ordering::Acquire);
+                let prev = pump_ack.fetch_max(snap, Ordering::Release);
+                if snap > prev {
+                    pump_notify.notify_waiters();
+                } else {
+                    thread::yield_now();
+                }
+            }
+            pump_notify.notify_waiters();
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        rt.block_on(async {
+            for _ in 0..400u32 {
+                let ticket = req.fetch_add(1, Ordering::SeqCst) + 1;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+                while ack.load(Ordering::Acquire) < ticket {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if ack.load(Ordering::Acquire) >= ticket {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::timeout_at(deadline, notified).await.is_ok(),
+                        "flush barrier missed wakeup at ticket={ticket}"
+                    );
+                }
+            }
+        });
+        stop.store(true, Ordering::Release);
+        pump.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unexpected delay across 400 barriers: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wizard_hub_handles_reentrant_unsubscribe_and_wifi_error_reset() {
+        let hub = device_manager::DeviceWizardHub::new();
+        let seen = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let unsub_slot: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+
+        let id1 = hub.subscribe({
+            let hub_ref = hub.clone();
+            let slot = unsub_slot.clone();
+            let seen = seen.clone();
+            Rc::new(move |devs, outcome| {
+                seen.borrow_mut()
+                    .push((devs.len(), outcome.map(|(ok, _)| *ok).unwrap_or(false)));
+                if let Some(id) = slot.take() {
+                    hub_ref.unsubscribe(id);
+                }
+            })
+        });
+        unsub_slot.set(Some(id1));
+
+        let _id2 = hub.subscribe({
+            let seen = seen.clone();
+            Rc::new(move |devs, outcome| {
+                seen.borrow_mut()
+                    .push((devs.len() + 100, outcome.map(|(ok, _)| *ok).unwrap_or(false)));
+            })
+        });
+
+        hub.notify_wifi_setup_result(false, "iPhone locked".to_string());
+        assert_eq!(*seen.borrow(), vec![(0, false), (100, false)]);
+
+        seen.borrow_mut().clear();
+        hub.notify_wifi_setup_result(true, "Paired".to_string());
+        // Listener 1 unsubscribed itself re-entrantly; only listener 2 must fire now.
+        assert_eq!(*seen.borrow(), vec![(100, true)]);
     }
 }

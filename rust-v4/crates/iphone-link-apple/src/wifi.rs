@@ -579,6 +579,12 @@ fn now_iso_string() -> String {
     now_epoch_secs().to_string()
 }
 
+static WIFI_STATE_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn wifi_state_lock() -> &'static Mutex<()> {
+    WIFI_STATE_FILE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub fn wifi_state_path() -> PathBuf {
     if let Ok(p) = std::env::var("IPHONE_LINK_WIFI_STATE_PATH") {
         let trimmed = p.trim();
@@ -631,22 +637,35 @@ pub fn load_wifi_state_value() -> Value {
 
 pub fn save_wifi_state_value(val: &Value) -> Result<(), String> {
     let path = wifi_state_path();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
     let text = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
-    match fs::write(&path, &text) {
+    let write_atomic = |target: &Path| -> Result<(), std::io::Error> {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("wifi_state.json");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = target.with_file_name(format!(
+            ".{file_name}.tmp.{}.{nonce}",
+            std::process::id()
+        ));
+        fs::write(&tmp, &text)?;
+        fs::rename(&tmp, target)
+    };
+    match write_atomic(&path) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             if let Some(unified) = crate::app_paths::unified_localappdata_dir() {
                 let fb = unified.join("wifi_state.json");
-                if fb != path {
-                    let _ = fs::create_dir_all(&unified);
-                    if fs::write(&fb, &text).is_ok() {
-                        return Ok(());
-                    }
+                if fb != path && write_atomic(&fb).is_ok() {
+                    return Ok(());
                 }
             }
             let err_msg = format!("write {}: {first_err}", path.display());
@@ -712,6 +731,7 @@ pub fn update_device_wifi_state(
     if udid.is_empty() {
         return Value::Object(Map::new());
     }
+    let _state_guard = wifi_state_lock().lock().ok();
     let mut root = load_wifi_state_value();
     let Some(root_obj) = root.as_object_mut() else {
         return Value::Object(Map::new());
@@ -1000,6 +1020,7 @@ pub fn update_device_full_metadata(
         return;
     }
 
+    let _state_guard = wifi_state_lock().lock().ok();
     let mut root = load_wifi_state_value();
     let Some(root_obj) = root.as_object_mut() else {
         return;
@@ -1151,6 +1172,7 @@ pub fn forget_device(udid: &str) -> Result<bool, String> {
         return Err("Invalid device UDID.".to_string());
     }
 
+    let _state_guard = wifi_state_lock().lock().ok();
     let mut removed_any = false;
     let file_name = format!("remote_{clean}.plist");
     for dir in record_dirs() {

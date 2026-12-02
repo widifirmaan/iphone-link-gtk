@@ -1303,6 +1303,8 @@ impl CdTunnelRouter {
                 break;
             }
             let notified = self.tx_flush_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.tx_flush_ack.load(Ordering::Acquire) >= ticket {
                 break;
             }
@@ -2105,6 +2107,8 @@ impl CdTcpConn {
             while ack.load(Ordering::Acquire) < ticket && !self.router_stopped.load(Ordering::Relaxed)
             {
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if ack.load(Ordering::Acquire) >= ticket {
                     break;
                 }
