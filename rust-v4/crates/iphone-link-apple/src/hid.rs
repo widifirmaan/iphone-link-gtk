@@ -51,7 +51,7 @@ pub const KEY_ENTER: u8 = 0x28;
 pub const KEY_TAB: u8 = 0x2B;
 pub const KEY_SPACE: u8 = 0x2C;
 
-pub const LOCK_HOLD_DURATION_MS: u64 = 500; // Calibrated iOS SpringBoard 500 ms press-and-hold (below 1000 ms Siri)
+pub const LOCK_HOLD_DURATION_MS: u64 = 90; // Crisp Side/Power tap (~90 ms) — locks reliably without triggering iOS Siri (~400+ ms)
 pub const LOCK_POST_STEALTH_SETTLE_MS: u64 = 80;
 pub const LOCK_DISPATCH_DEBOUNCE_MS: u64 = 600;
 pub const STEALTH_DIM_STEPS: usize = 16;
@@ -1385,13 +1385,13 @@ pub fn lock_iphone_screen_with_hold(perform_sleep_hold: bool) -> LockScreenResul
 
     let locked_ok = !perform_sleep_hold || !phys_active || live_dispatched;
     let (channel, err_msg) = if !perform_sleep_hold {
-        protocol_steps.push("symbolic_500ms_hold".to_string());
+        protocol_steps.push("symbolic_90ms_hold".to_string());
         ("symbolic", "")
     } else if phys_active && live_dispatched {
         protocol_steps.extend([
             "indigo_button_down(0x0C,0x0030)".to_string(),
             "flush_barrier".to_string(),
-            "hold_500ms".to_string(),
+            "hold_90ms".to_string(),
             "indigo_button_up(0x0C,0x0030)".to_string(),
         ]);
         ("indigo_xpc_or_uhid", "")
@@ -1399,7 +1399,7 @@ pub fn lock_iphone_screen_with_hold(perform_sleep_hold: bool) -> LockScreenResul
         protocol_steps.push("enqueue_failed".to_string());
         ("physical_enqueue_failed", "Physical HID worker queue unavailable")
     } else {
-        protocol_steps.push("offline_mock_hold_500ms".to_string());
+        protocol_steps.push("offline_mock_hold_90ms".to_string());
         ("mock_self_test", "")
     };
 
@@ -1434,6 +1434,19 @@ pub fn lock_iphone_screen_with_hold(perform_sleep_hold: bool) -> LockScreenResul
         duration_ms: elapsed_ms,
         button_events: events,
     }
+}
+
+/// Wakes a sleeping iPhone screen cleanly and clears the intentional lock flag so idle guard resumes.
+pub fn wake_iphone_screen() -> Result<bool, String> {
+    record_user_input_activity(false);
+    if let Ok(mut g) = runtime_state().lock() {
+        g.device_intentionally_locked = false;
+    }
+    let dispatched = dispatch_physical_button_name("wake", "press")?;
+    if dispatched {
+        crate::mirror::request_live_pli();
+    }
+    Ok(dispatched)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2982,14 +2995,14 @@ mod tests {
         let initial_keys = ctrl.key_history.len();
         let (duration, events) = ctrl.execute_synchronous_lock();
 
-        assert_eq!(LOCK_HOLD_DURATION_MS, 500);
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
         assert!(
-            duration >= Duration::from_millis(450),
+            duration >= Duration::from_millis(60),
             "Lock hold too short (iOS bounce filter risk): {:?}",
             duration
         );
         assert!(
-            duration <= Duration::from_millis(750),
+            duration <= Duration::from_millis(250),
             "Lock hold too long (Siri risk): {:?}",
             duration
         );
@@ -3357,16 +3370,16 @@ mod tests {
         let _guard = STATE_TEST_LOCK.lock().unwrap();
         reset_hid_runtime_state();
 
-        // 1. Calibrated Power/Lock hold strictly in 480..=520ms (iOS SpringBoard 0.5s press-and-hold, <1000ms Siri)
-        assert!((480..=520).contains(&LOCK_HOLD_DURATION_MS));
-        assert_eq!(LOCK_HOLD_DURATION_MS, 500);
+        // 1. Calibrated Power/Lock tap strictly in 60..=140ms (locks immediately, safely below ~400ms Siri)
+        assert!((60..=140).contains(&LOCK_HOLD_DURATION_MS));
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
         for name in ["lock", "power"] {
             let (page, usage, hold) = resolve_named_button(name).expect("named button");
             assert_eq!((page, usage), (HID_USAGE_PAGE_CONSUMER, HID_USAGE_POWER_BUTTON));
-            assert!((480..=520).contains(&hold) && hold < 750);
+            assert!((60..=140).contains(&hold) && hold < 200);
             let (btn, bhold) = IndigoButton::from_name(name).expect("IndigoButton::from_name");
             assert_eq!(btn, IndigoButton::PowerLock);
-            assert!((480..=520).contains(&bhold) && bhold < 750);
+            assert!((60..=140).contains(&bhold) && bhold < 200);
         }
 
         // 2. Stealth restore + single down/up pair, plus 600ms debounce rejects rapid 2nd call
@@ -3374,7 +3387,7 @@ mod tests {
         let first = lock_iphone_screen_with_hold(true);
         assert!(first.ok && first.locked);
         assert!(first.stealth_restored && first.restore_steps == 4);
-        assert!(first.duration_ms >= 450 && first.duration_ms <= 750);
+        assert!(first.duration_ms >= 60 && first.duration_ms <= 250);
         assert!(
             first
                 .button_events
@@ -3395,13 +3408,13 @@ mod tests {
         let _guard = STATE_TEST_LOCK.lock().unwrap();
         reset_hid_runtime_state();
 
-        assert_eq!(LOCK_HOLD_DURATION_MS, 500);
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
         assert_eq!(LOCK_POST_STEALTH_SETTLE_MS, 80);
         assert_eq!(LOCK_DISPATCH_DEBOUNCE_MS, 600);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(10), 480);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(25), 480);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(500), 500);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(1200), 520);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(10), 60);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(25), 60);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(90), 90);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(1200), 140);
 
         let _ = set_iphone_physical_brightness("min", 16, false);
         let wall_start = Instant::now();
@@ -3410,12 +3423,12 @@ mod tests {
         assert!(first.ok && first.locked);
         assert!(first.stealth_restored && first.restore_steps == 4);
         assert!(
-            total_ms >= 550,
-            "Stealth restore + 80ms settle + 500ms hold expected >=550ms total, got {total_ms}ms"
+            total_ms >= 150,
+            "Stealth restore + 80ms settle + 90ms hold expected >=150ms total, got {total_ms}ms"
         );
         assert!(
-            first.duration_ms >= 450 && first.duration_ms <= 750,
-            "Power/Lock hold duration outside 500ms sleep band (450..=750ms): {}ms",
+            first.duration_ms >= 60 && first.duration_ms <= 250,
+            "Power/Lock hold duration outside 90ms sleep band (60..=250ms): {}ms",
             first.duration_ms
         );
         assert_eq!(
@@ -3439,10 +3452,10 @@ mod tests {
         let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_hid_runtime_state();
 
-        // 1. Fresh-open indigo XPC handshake settle constant & calibrated 500ms sleep hold (< 1000ms Siri)
+        // 1. Fresh-open indigo XPC handshake settle constant & calibrated 90ms sleep tap (< Siri)
         assert_eq!(crate::physical_stream::INDIGO_XPC_FRESH_OPEN_SETTLE_MS, 180);
-        assert_eq!(LOCK_HOLD_DURATION_MS, 500);
-        assert!((480..=520).contains(&crate::physical_stream::clamp_power_lock_hold_ms(500)));
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
+        assert!((60..=140).contains(&crate::physical_stream::clamp_power_lock_hold_ms(90)));
 
         // 2. Active Stealth Dim is restored (4 brightness-up steps + stealth_restored=true) and
         //    is_stealth_dim_active() flips false synchronously BEFORE PowerLock press.
@@ -3482,15 +3495,15 @@ mod tests {
         reset_hid_runtime_state();
         clear_lock_trace_for_test();
 
-        assert_eq!(LOCK_HOLD_DURATION_MS, 500);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(10), 480);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(500), 500);
-        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(1200), 520);
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(10), 60);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(90), 90);
+        assert_eq!(crate::physical_stream::clamp_power_lock_hold_ms(1200), 140);
 
         let _ = set_iphone_physical_brightness("min", 16, false);
         let first = lock_iphone_screen_with_hold(true);
         assert!(first.ok && first.locked && first.stealth_restored && first.restore_steps == 4);
-        assert!(first.duration_ms >= 450 && first.duration_ms <= 750);
+        assert!(first.duration_ms >= 60 && first.duration_ms <= 250);
         assert!(!is_stealth_dim_active());
 
         // Immediate second call hits 600ms debounce so double-click cannot stack into Siri (>=1000ms)
@@ -3500,10 +3513,10 @@ mod tests {
 
         record_lock_wire_outcome("indigo_xpc", true, None);
         let json = lock_trace_json();
-        assert!(json.contains(r#""lockHoldDurationMs":500"#), "{json}");
+        assert!(json.contains(r#""lockHoldDurationMs":90"#), "{json}");
         assert!(json.contains(r#""usagePage":12"#), "{json}");
         assert!(json.contains(r#""usageCode":48"#), "{json}");
-        assert!(json.contains(r#""holdMs":500"#), "{json}");
+        assert!(json.contains(r#""holdMs":90"#), "{json}");
         assert!(json.contains(r#""wireOutcome":"indigo_xpc:ok""#), "{json}");
 
         clear_lock_trace_for_test();

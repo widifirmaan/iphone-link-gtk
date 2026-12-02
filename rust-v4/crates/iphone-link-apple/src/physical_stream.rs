@@ -868,10 +868,37 @@ fn tunnel_wake_waker(_wake: Arc<TunnelWakeFd>) -> Waker {
     noop_waker()
 }
 
-/// Power/Lock (`0x0C, 0x0030`) hold duration clamp (`480..=520 ms`): calibrated 0.5 s iOS
-/// SpringBoard sleep hold (passes bounce threshold cleanly while staying well under 1.0 s Siri).
+/// Power/Lock (`0x0C, 0x0030`) hold duration clamp (`60..=140 ms`): quick hardware Side Button
+/// tap so iOS locks immediately without crossing into Siri (~400+ ms press-and-hold).
 pub fn clamp_power_lock_hold_ms(hold_ms: u64) -> u64 {
-    hold_ms.clamp(480, 520)
+    hold_ms.clamp(60, 140)
+}
+
+/// Builds orientation-aware bottom-bezel swipe-up steps (`y = 65535 -> 18000`) for HomeCombo.
+/// Anchors touch-down on exact `y = 65535` (held `16 ms`) so iOS SpringBoard claims the gesture
+/// instead of scrolling the foreground app.
+pub fn build_home_combo_swipe_steps(rotation_deg: u32) -> [(bool, u16, u16, u64); 9] {
+    let rot = rotation_deg % 360;
+    let map = |y: u16| crate::hid::inverse_touch_coords(32768, y, rot);
+    let (x0, y0) = map(32768);
+    let (xs, ys) = map(65535);
+    let (x1, y1) = map(58000);
+    let (x2, y2) = map(50000);
+    let (x3, y3) = map(42000);
+    let (x4, y4) = map(34000);
+    let (x5, y5) = map(26000);
+    let (xe, ye) = map(18000);
+    [
+        (false, x0, y0, 8),
+        (true, xs, ys, 16),
+        (true, x1, y1, 8),
+        (true, x2, y2, 8),
+        (true, x3, y3, 8),
+        (true, x4, y4, 8),
+        (true, x5, y5, 8),
+        (true, xe, ye, 8),
+        (false, xe, ye, 0),
+    ]
 }
 
 #[cfg(windows)]
@@ -4133,20 +4160,11 @@ fn spawn_physical_hid_worker(
                                 }
                             }
                             PhysicalHidCommand::HomeCombo => {
-                                // 1) dtuhidd-FIRST: Force Touch Release + 6-step bottom Home-Bar Swipe-Up (65500 -> 26000)
-                                // Never blocked by stale Indigo session after long keyboard/paste bursts!
+                                // 1) dtuhidd-FIRST: Force Touch Release + exact bottom bezel y=65535 anchor + flick up (rotation-aware)
                                 ensure_auth_settle();
-                                let swipe_steps: [(bool, u16, u16, u64); 9] = [
-                                    (false, 32768, 32768, 8),
-                                    (true, 32768, 65500, 10),
-                                    (true, 32768, 59000, 10),
-                                    (true, 32768, 52500, 10),
-                                    (true, 32768, 46000, 10),
-                                    (true, 32768, 39500, 10),
-                                    (true, 32768, 32500, 10),
-                                    (true, 32768, 26000, 10),
-                                    (false, 32768, 26000, 0),
-                                ];
+                                let swipe_steps = build_home_combo_swipe_steps(
+                                    crate::hid::get_active_rotation_deg(),
+                                );
                                 for (contact, x, y, delay_ms) in swipe_steps {
                                     let report = build_touchscreen_report_58b(
                                         contact,
@@ -4192,7 +4210,7 @@ fn spawn_physical_hid_worker(
                                     .is_some();
                                     if ind_ok {
                                         sent_this_cmd += 1;
-                                        std::thread::sleep(Duration::from_millis(30));
+                                        std::thread::sleep(Duration::from_millis(50));
                                         let up = build_indigo_button_xpc(0x0C, 0x0040, false);
                                         if tokio::time::timeout(
                                             Duration::from_millis(150),
@@ -7690,5 +7708,25 @@ mod tests {
             false,
         );
         assert_eq!(pre_frame, "iPhone USB tidak ditemukan di usbmuxd.");
+    }
+
+    #[test]
+    fn home_combo_uses_rotated_bezel_anchor_and_quick_lock_clamp() {
+        assert_eq!(clamp_power_lock_hold_ms(10), 60);
+        assert_eq!(clamp_power_lock_hold_ms(90), 90);
+        assert_eq!(clamp_power_lock_hold_ms(500), 140);
+
+        let portrait = build_home_combo_swipe_steps(0);
+        assert_eq!(portrait[0], (false, 32768, 32768, 8));
+        assert_eq!(portrait[1], (true, 32768, 65535, 16));
+        assert_eq!(portrait[7], (true, 32768, 18000, 8));
+        assert_eq!(portrait[8], (false, 32768, 18000, 0));
+
+        // In 90° clockwise display rotation, bottom bezel transforms via inverse_touch_coords
+        let landscape = build_home_combo_swipe_steps(90);
+        assert_ne!(landscape[1], portrait[1]);
+        assert_eq!(landscape[1].0, true);
+        assert_eq!(landscape[1].3, 16);
+        assert_eq!(landscape[8].0, false);
     }
 }

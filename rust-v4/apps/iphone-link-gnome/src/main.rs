@@ -38,6 +38,8 @@ mod video_stage;
 use input_bridge::{FrameGeometry, UiShortcutCommand};
 use native_input::NativeInputConfig;
 
+const USER_GITHUB_REPO_URL: &str = "https://github.com/widifirmaan/iphone-link-gtk";
+
 fn escape_adw(text: &str) -> gtk::glib::GString {
     gtk::glib::markup_escape_text(text)
 }
@@ -306,6 +308,9 @@ fn build_ui(app: &adw::Application) {
         Rc::new(RefCell::new(Some(app.hold())));
     let inhibit_cookie: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
     let suppress_stealth_signal = Rc::new(Cell::new(false));
+    let suppress_wake_lock_signal = Rc::new(Cell::new(false));
+    let suppress_mute_signal = Rc::new(Cell::new(false));
+    let pending_auto_stealth_sync = Arc::new(AtomicI8::new(-1));
     let suppress_landscape_signal = Rc::new(Cell::new(false));
     let suppress_combo_signal = Rc::new(Cell::new(false));
     let suppress_startup_signal = Rc::new(Cell::new(false));
@@ -368,20 +373,8 @@ fn build_ui(app: &adw::Application) {
     let refresh_devices_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh_devices_btn.set_tooltip_text(Some("Refresh connected devices"));
     refresh_devices_btn.add_css_class("flat");
-    content_header.pack_start(&refresh_devices_btn);
-
-    let sidebar_status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    sidebar_status_dot.set_valign(gtk::Align::Center);
-    sidebar_status_dot.add_css_class("gnome51-status-dot");
-    let live_telemetry_pill = gtk::Label::new(Some("Ready"));
-    live_telemetry_pill.add_css_class("caption");
-    live_telemetry_pill.add_css_class("gnome51-pill-chip");
-    live_telemetry_pill.set_halign(gtk::Align::Start);
-    let header_status_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    header_status_box.set_valign(gtk::Align::Center);
-    header_status_box.append(&sidebar_status_dot);
-    header_status_box.append(&live_telemetry_pill);
-    content_header.pack_start(&header_status_box);
+    refresh_devices_btn.add_css_class("gnome51-tab-refresh");
+    refresh_devices_btn.set_valign(gtk::Align::Center);
 
     let primary_menu_btn = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
@@ -390,11 +383,14 @@ fn build_ui(app: &adw::Application) {
     primary_menu_btn.add_css_class("flat");
     content_header.pack_end(&primary_menu_btn);
 
-    // Right-aligned Nautilus pathbar-style USB / Wi-Fi segmented pill
-    let pathbar_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    // Tab-style USB / Wi-Fi selector + refresh button live inside the discovery container
+    let pathbar_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     pathbar_box.add_css_class("gnome51-pathbar");
+    pathbar_box.set_hexpand(true);
     let usb_toggle = gtk::ToggleButton::with_label("USB");
+    usb_toggle.set_hexpand(true);
     let wifi_toggle = gtk::ToggleButton::with_label("Wi-Fi");
+    wifi_toggle.set_hexpand(true);
     wifi_toggle.set_group(Some(&usb_toggle));
     if app_settings.borrow().transport == "wifi" {
         wifi_toggle.set_active(true);
@@ -403,16 +399,47 @@ fn build_ui(app: &adw::Application) {
     }
     pathbar_box.append(&usb_toggle);
     pathbar_box.append(&wifi_toggle);
-    content_header.pack_end(&pathbar_box);
+
+    let transport_tab_container = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    transport_tab_container.add_css_class("gnome51-transport-tabs");
+    transport_tab_container.append(&pathbar_box);
+    transport_tab_container.append(&refresh_devices_btn);
 
     // Hardware stage actions placed cleanly in bottom icon bar & More popover
     let build_menu_action_btn = |title: &str| -> (gtk::Button, gtk::Label) {
         let lbl = gtk::Label::new(Some(title));
+        lbl.set_halign(gtk::Align::Start);
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
         let btn = gtk::Button::builder().child(&lbl).build();
+        btn.set_halign(gtk::Align::Fill);
         btn.add_css_class("flat");
+        btn.add_css_class("gnome51-menu-btn");
         (btn, lbl)
+    };
+    let build_menu_toggle_row = |title: &str| -> (gtk::Box, gtk::Label, gtk::Switch) {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.add_css_class("gnome51-menu-toggle");
+        let lbl = gtk::Label::new(Some(title));
+        lbl.set_halign(gtk::Align::Start);
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        let sw = gtk::Switch::new();
+        sw.set_valign(gtk::Align::Center);
+        sw.set_sensitive(false);
+        let click = gtk::GestureClick::new();
+        click.connect_released({
+            let sw = sw.clone();
+            move |_, _, _, _| {
+                if sw.is_sensitive() {
+                    sw.set_active(!sw.is_active());
+                }
+            }
+        });
+        lbl.add_controller(click);
+        row.append(&lbl);
+        row.append(&sw);
+        (row, lbl, sw)
     };
     let (restart_mirror_btn, restart_mirror_lbl) = build_menu_action_btn("Restart");
     restart_mirror_btn.set_tooltip_text(Some("Restart mirroring session"));
@@ -537,6 +564,7 @@ fn build_ui(app: &adw::Application) {
     discovery_inner.set_vexpand(true);
     discovery_inner.set_margin_top(12);
     discovery_inner.set_margin_bottom(8);
+    discovery_inner.append(&transport_tab_container);
     discovery_inner.append(&devices_group);
     discovery_inner.append(&quick_connect_group);
     let discovery_box = adw::Clamp::builder()
@@ -622,30 +650,12 @@ fn build_ui(app: &adw::Application) {
     quick_nav_box.set_halign(gtk::Align::Center);
     quick_nav_box.set_visible(false);
 
-    // Secondary hardware & stage actions inside the unified 3-dot menu (flat rows matching Preferences..About)
-    let stealth_menu_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    stealth_menu_row.set_margin_start(12);
-    stealth_menu_row.set_margin_end(8);
-    stealth_menu_row.set_margin_top(4);
-    stealth_menu_row.set_margin_bottom(4);
-    let stealth_quick_lbl = gtk::Label::new(Some("Stealth Dim"));
-    stealth_quick_lbl.set_xalign(0.0);
-    stealth_quick_lbl.set_hexpand(true);
-    let stealth_quick_switch = gtk::Switch::new();
-    stealth_quick_switch.set_valign(gtk::Align::Center);
-    stealth_quick_switch.set_sensitive(false);
-    let stealth_lbl_click = gtk::GestureClick::new();
-    stealth_lbl_click.connect_released({
-        let sw = stealth_quick_switch.clone();
-        move |_, _, _, _| {
-            if sw.is_sensitive() {
-                sw.set_active(!sw.is_active());
-            }
-        }
-    });
-    stealth_quick_lbl.add_controller(stealth_lbl_click);
-    stealth_menu_row.append(&stealth_quick_lbl);
-    stealth_menu_row.append(&stealth_quick_switch);
+    // Secondary hardware & stage actions inside the unified 3-dot menu (uniform left-aligned rows & toggles)
+    let (wake_lock_menu_row, wake_lock_lbl, wake_lock_switch) =
+        build_menu_toggle_row("Wake / Lock");
+    let (mute_menu_row, mute_lbl, mute_switch) = build_menu_toggle_row("Mute");
+    let (stealth_menu_row, stealth_quick_lbl, stealth_quick_switch) =
+        build_menu_toggle_row("Stealth Dim");
 
     let mut hardware_buttons = Vec::new();
     let mut hid_btn_by_action: Vec<(&'static str, gtk::Button, Option<gtk::Label>)> = Vec::new();
@@ -655,11 +665,8 @@ fn build_ui(app: &adw::Application) {
         ("Recent", Some("view-grid-symbolic"), "recent"),
         ("Control", Some("preferences-system-symbolic"), "control-center"),
         ("Notifications", None, "notifications"),
-        ("Wake", None, "wake"),
         ("Vol -", Some("audio-volume-low-symbolic"), "volume-down"),
         ("Vol +", Some("audio-volume-high-symbolic"), "volume-up"),
-        ("Brightness -", None, "brightness-down"),
-        ("Brightness +", None, "brightness-up"),
         ("Keyboard", None, "keyboard-toggle"),
     ] {
         let (btn, lbl_opt) = if let Some(icon) = icon_opt {
@@ -743,9 +750,6 @@ fn build_ui(app: &adw::Application) {
             .expect("registered hid menu label")
     };
     let menu_notif_lbl = find_hid_label("notifications");
-    let menu_wake_lbl = find_hid_label("wake");
-    let menu_bright_down_lbl = find_hid_label("brightness-down");
-    let menu_bright_up_lbl = find_hid_label("brightness-up");
     let menu_kbd_lbl = find_hid_label("keyboard-toggle");
 
     quick_nav_box.append(&fullscreen_btn);
@@ -761,22 +765,18 @@ fn build_ui(app: &adw::Application) {
 
     let more_controls_section = gtk::Box::new(gtk::Orientation::Vertical, 2);
     more_controls_section.append(&restart_mirror_btn);
-    for extra_action in [
-        "notifications",
-        "wake",
-        "brightness-down",
-        "brightness-up",
-        "keyboard-toggle",
-    ] {
+    for extra_action in ["notifications", "keyboard-toggle"] {
         more_controls_section.append(&find_hid(extra_action));
     }
+    more_controls_section.append(&wake_lock_menu_row);
+    more_controls_section.append(&mute_menu_row);
     more_controls_section.append(&stealth_menu_row);
     more_controls_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     more_controls_section.set_visible(false);
 
     let (menu_prefs_btn, menu_prefs_lbl) = build_menu_action_btn("Preferences");
     let (menu_shortcuts_btn, menu_shortcuts_lbl) = build_menu_action_btn("Keyboard Shortcuts");
-    let (menu_about_btn, menu_about_lbl) = build_menu_action_btn("About iPhone Link");
+    let (menu_about_btn, menu_about_lbl) = build_menu_action_btn("About iPhone Link GTK");
     let (menu_quit_btn, menu_quit_lbl) = build_menu_action_btn("Quit");
 
     let unified_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -1160,28 +1160,20 @@ fn build_ui(app: &adw::Application) {
         let content_title = content_title.clone();
         let lang = lang_en_flag.clone();
         let back_btn = back_to_mirror_btn.clone();
-        let header_status = header_status_box.clone();
         let stop_btn = stop_mirror.clone();
-        let refresh_btn = refresh_devices_btn.clone();
-        let pathbar = pathbar_box.clone();
         let menu_btn = primary_menu_btn.clone();
         let mirror_active = mirror_active_flag.clone();
         Rc::new(move |page_id: &str| {
             views.set_visible_child_name(page_id);
             let on_settings = page_id == "settings";
             back_btn.set_visible(on_settings);
-            header_status.set_visible(!on_settings);
             menu_btn.set_visible(!on_settings);
             if on_settings {
                 stop_btn.set_visible(false);
-                refresh_btn.set_visible(false);
-                pathbar.set_visible(false);
                 content_title.set_title(gnome51_ui::page_title("settings", lang.get()));
             } else {
                 let active = mirror_active.get();
                 stop_btn.set_visible(active);
-                refresh_btn.set_visible(!active);
-                pathbar.set_visible(!active);
                 content_title.set_title("");
             }
         })
@@ -1244,13 +1236,11 @@ fn build_ui(app: &adw::Application) {
         let action_about = gtk::gio::SimpleAction::new("about", None);
         action_about.connect_activate({
             let win = window.clone();
-            let lang = lang_en_flag.clone();
             move |_, _| {
                 gnome51_ui::present_about_dialog(
                     &win,
                     updater::CURRENT_VERSION,
-                    updater::PUBLIC_GITHUB_REPO_URL,
-                    lang.get(),
+                    USER_GITHUB_REPO_URL,
                 );
             }
         });
@@ -1361,10 +1351,9 @@ fn build_ui(app: &adw::Application) {
         let restart_mirror_btn = restart_mirror_btn.clone();
         let restart_mirror_lbl = restart_mirror_lbl.clone();
         let menu_notif_lbl = menu_notif_lbl.clone();
-        let menu_wake_lbl = menu_wake_lbl.clone();
-        let menu_bright_down_lbl = menu_bright_down_lbl.clone();
-        let menu_bright_up_lbl = menu_bright_up_lbl.clone();
         let menu_kbd_lbl = menu_kbd_lbl.clone();
+        let wake_lock_lbl = wake_lock_lbl.clone();
+        let mute_lbl = mute_lbl.clone();
         let scan_wifi_btn = scan_wifi_btn.clone();
         let pair_wifi_btn = pair_wifi_btn.clone();
         let stealth_quick_lbl = stealth_quick_lbl.clone();
@@ -1407,7 +1396,6 @@ fn build_ui(app: &adw::Application) {
         let auto_stealth_row = auto_stealth_row.clone();
         let auto_lock_row = auto_lock_row.clone();
         let copy_fixes_btn = copy_fixes_btn.clone();
-        let live_telemetry_pill = live_telemetry_pill.clone();
         let mirror_status = mirror_status.clone();
         let mirror_active = mirror_active_flag.clone();
         let hardware_buttons = hardware_buttons.clone();
@@ -1415,39 +1403,28 @@ fn build_ui(app: &adw::Application) {
         Rc::new(move |en: bool| {
             lang_en_flag.set(en);
             let hw_en = [
-                ("Back", true),
-                ("Home", true),
-                ("Recent", true),
-                ("Control Center", true),
-                ("Notifications", false),
-                ("Wake", false),
-                ("Volume -", true),
-                ("Volume +", true),
-                ("iOS Mute", false),
-                ("Bright -", false),
-                ("Bright +", false),
-                ("Keyboard", false),
+                "Back",
+                "Home",
+                "Recent",
+                "Control Center",
+                "Notifications",
+                "Volume -",
+                "Volume +",
+                "Keyboard",
             ];
             let hw_id = [
-                ("Kembali", true),
-                ("Beranda", true),
-                ("Terbaru", true),
-                ("Pusat Kontrol", true),
-                ("Notifikasi", false),
-                ("Bangunkan", false),
-                ("Volume -", true),
-                ("Volume +", true),
-                ("Bisu iOS", false),
-                ("Cerah -", false),
-                ("Cerah +", false),
-                ("Keyboard", false),
+                "Kembali",
+                "Beranda",
+                "Terbaru",
+                "Pusat Kontrol",
+                "Notifikasi",
+                "Volume -",
+                "Volume +",
+                "Keyboard",
             ];
             let hw_labels = if en { &hw_en } else { &hw_id };
-            for (btn, (lbl, icon_only)) in hardware_buttons.iter().zip(hw_labels.iter()) {
+            for (btn, lbl) in hardware_buttons.iter().zip(hw_labels.iter()) {
                 btn.set_tooltip_text(Some(lbl));
-                if !*icon_only {
-                    btn.set_label(lbl);
-                }
             }
 
             if views.visible_child_name().as_deref() == Some("settings") {
@@ -1465,9 +1442,9 @@ fn build_ui(app: &adw::Application) {
                 "Pintasan Keyboard"
             });
             menu_about_lbl.set_label(if en {
-                "About iPhone Link"
+                "About iPhone Link GTK"
             } else {
-                "Tentang iPhone Link"
+                "Tentang iPhone Link GTK"
             });
             menu_quit_lbl.set_label(if en { "Quit" } else { "Keluar" });
             primary_menu_btn.set_tooltip_text(Some(if en {
@@ -1511,16 +1488,14 @@ fn build_ui(app: &adw::Application) {
                 restart_mirror_lbl.set_label("Restart");
                 restart_mirror_btn.set_tooltip_text(Some("Restart mirroring session"));
                 menu_notif_lbl.set_label("Notifications");
-                menu_wake_lbl.set_label("Wake");
-                menu_bright_down_lbl.set_label("Brightness -");
-                menu_bright_up_lbl.set_label("Brightness +");
                 menu_kbd_lbl.set_label("Keyboard");
+                wake_lock_lbl.set_label("Wake / Lock");
+                mute_lbl.set_label("Mute");
                 scan_wifi_btn.set_label("Scan");
                 pair_wifi_btn.set_label("Pair USB");
                 anti_blank_dismiss_btn.set_label("Dismiss");
                 stealth_quick_lbl.set_label("Stealth Dim");
                 if !mirror_active.get() {
-                    live_telemetry_pill.set_label("Ready");
                     mirror_status.set_label("Idle — select a paired iPhone");
                 }
                 display_group.set_title(&escape_adw("Display & Stream"));
@@ -1611,16 +1586,14 @@ fn build_ui(app: &adw::Application) {
                 restart_mirror_lbl.set_label("Mulai Ulang");
                 restart_mirror_btn.set_tooltip_text(Some("Mulai ulang sesi mirroring"));
                 menu_notif_lbl.set_label("Notifikasi");
-                menu_wake_lbl.set_label("Bangunkan");
-                menu_bright_down_lbl.set_label("Kecerahan -");
-                menu_bright_up_lbl.set_label("Kecerahan +");
                 menu_kbd_lbl.set_label("Papan Ketik");
+                wake_lock_lbl.set_label("Bangunkan / Kunci");
+                mute_lbl.set_label("Bisukan");
                 scan_wifi_btn.set_label("Pindai");
                 pair_wifi_btn.set_label("Atur USB");
                 anti_blank_dismiss_btn.set_label("Tutup");
                 stealth_quick_lbl.set_label("Stealth Dim");
                 if !mirror_active.get() {
-                    live_telemetry_pill.set_label("Siap");
                     mirror_status.set_label("Siaga — pilih iPhone yang terhubung");
                 }
                 display_group.set_title(&escape_adw("Tampilan & Stream"));
@@ -2276,6 +2249,71 @@ fn build_ui(app: &adw::Application) {
             gtk::glib::Propagation::Proceed
         }
     });
+    wake_lock_switch.connect_active_notify({
+        let status = status_message.clone();
+        let updates = device_actions_tx.clone();
+        let suppress = suppress_wake_lock_signal.clone();
+        let stealth_sync = pending_auto_stealth_sync.clone();
+        move |sw| {
+            if suppress.get() {
+                return;
+            }
+            let want_lock = sw.is_active();
+            let op_gen = next_wake_lock_op_gen();
+            let sync_slot = stealth_sync.clone();
+            let upd = updates.clone();
+            status.set_label(if want_lock {
+                "Locking iPhone..."
+            } else {
+                "Waking iPhone..."
+            });
+            let _ = thread::Builder::new()
+                .name("iphone-wake-lock-toggle".to_string())
+                .spawn(move || {
+                    let result = match set_iphone_wake_or_lock_serialized(want_lock, op_gen) {
+                        Ok((msg, stealth_restored)) => {
+                            if stealth_restored {
+                                sync_slot.store(0, Ordering::SeqCst);
+                            }
+                            Ok(msg)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let _ = upd.send(DeviceActionUpdate {
+                        action_id: usize::MAX,
+                        result,
+                    });
+                    wake_bg_ui_pumps();
+                });
+        }
+    });
+    mute_switch.connect_active_notify({
+        let status = status_message.clone();
+        let updates = device_actions_tx.clone();
+        let suppress = suppress_mute_signal.clone();
+        move |sw| {
+            if suppress.get() {
+                return;
+            }
+            let want_mute = sw.is_active();
+            let upd = updates.clone();
+            status.set_label(if want_mute {
+                "Muting iPhone..."
+            } else {
+                "Unmuting iPhone..."
+            });
+            let _ = thread::Builder::new()
+                .name("iphone-mute-toggle".to_string())
+                .spawn(move || {
+                    let result = set_iphone_mute_serialized(want_mute);
+                    let _ = upd.send(DeviceActionUpdate {
+                        action_id: usize::MAX,
+                        result,
+                    });
+                    wake_bg_ui_pumps();
+                });
+        }
+    });
     stealth_quick_switch.connect_active_notify({
         let status = status_message.clone();
         let updates = device_actions_tx.clone();
@@ -2732,9 +2770,6 @@ fn build_ui(app: &adw::Application) {
         anti_blank_label.clone(),
         status_message.clone(),
         mirror_status.clone(),
-        sidebar_status_dot.clone(),
-        live_telemetry_pill.clone(),
-        mirror_active_flag.clone(),
         mirror_commands_tx.clone(),
         scan_commands_tx.clone(),
         selected_udid.clone(),
@@ -2841,24 +2876,25 @@ fn build_ui(app: &adw::Application) {
                 anti_blank_label,
                 quick_nav_box,
                 hardware_buttons,
+                wake_lock_switch.clone(),
+                mute_switch.clone(),
                 stealth_quick_switch.clone(),
                 status_message.clone(),
                 mirror_status.clone(),
-                live_telemetry_pill,
-                sidebar_status_dot,
                 stop_mirror.clone(),
-                refresh_devices_btn.clone(),
                 more_controls_section.clone(),
                 restart_mirror_btn.clone(),
                 views.clone(),
-                pathbar_box.clone(),
                 mirror_active_flag.clone(),
                 mirror_active_shared.clone(),
                 frame_geometry.clone(),
                 app_settings.clone(),
                 display_rotation_deg.clone(),
                 airplay_native_landscape.clone(),
+                suppress_wake_lock_signal.clone(),
+                suppress_mute_signal.clone(),
                 suppress_stealth_signal.clone(),
+                pending_auto_stealth_sync.clone(),
                 suppress_landscape_signal.clone(),
                 landscape_btn.clone(),
                 input_router.clone(),
@@ -3258,10 +3294,71 @@ where
 
 static STEALTH_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 static STEALTH_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAKE_LOCK_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+static WAKE_LOCK_OP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MUTE_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 #[inline]
 fn next_stealth_op_gen() -> u64 {
     STEALTH_OP_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[inline]
+fn next_wake_lock_op_gen() -> u64 {
+    WAKE_LOCK_OP_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn set_iphone_wake_or_lock_serialized(want_lock: bool, op_gen: u64) -> Result<(String, bool), String> {
+    let _guard = WAKE_LOCK_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if WAKE_LOCK_OP_GEN.load(Ordering::Acquire) != op_gen {
+        return Ok(("Superseded by newer Wake / Lock toggle.".into(), false));
+    }
+    if !iphone_link_apple::physical_stream::is_physical_hid_active() {
+        return Err("Start a paired mirroring session before using Wake / Lock.".into());
+    }
+    if want_lock {
+        let res = iphone_link_apple::hid::lock_iphone_screen_with_hold(true);
+        if !res.ok {
+            Err("Could not lock iPhone through active HID session.".into())
+        } else if res.dispatched {
+            Ok((
+                if res.stealth_restored {
+                    "iPhone locked (stealth brightness restored).".into()
+                } else {
+                    "iPhone locked.".into()
+                },
+                res.stealth_restored,
+            ))
+        } else {
+            Ok(("Lock request debounced cleanly.".into(), false))
+        }
+    } else {
+        match iphone_link_apple::hid::wake_iphone_screen() {
+            Ok(true) => Ok(("Wake sent to iPhone.".into(), false)),
+            Ok(false) => Err("HID control unavailable for Wake.".into()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn set_iphone_mute_serialized(want_mute: bool) -> Result<String, String> {
+    let _guard = MUTE_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !iphone_link_apple::physical_stream::is_physical_hid_active() {
+        return Err("Start a paired mirroring session before toggling iPhone Mute.".into());
+    }
+    match perform_device_action("mute") {
+        Ok(true) => Ok(if want_mute {
+            "iPhone mute toggled on.".into()
+        } else {
+            "iPhone mute toggled off.".into()
+        }),
+        Ok(false) => Err("HID control unavailable for Mute.".into()),
+        Err(e) => Err(e),
+    }
 }
 
 fn set_iphone_stealth_dim_serialized(
@@ -3766,9 +3863,6 @@ fn attach_scan_updates(
     anti_blank_label: gtk::Label,
     message: gtk::Label,
     mirror_status: gtk::Label,
-    sidebar_dot: gtk::Box,
-    telemetry_pill: gtk::Label,
-    mirror_active: Rc<Cell<bool>>,
     mirror_commands: Sender<MirrorCommand>,
     scan_commands: Sender<ScanCommand>,
     selected_udid: Rc<RefCell<String>>,
@@ -3787,12 +3881,6 @@ fn attach_scan_updates(
             match update {
                 Ok((devices, Some(usbmux_err))) if devices.is_empty() => {
                     wizard_hub.update_devices(Vec::new());
-                    if !mirror_active.get() {
-                        sidebar_dot.remove_css_class("online");
-                        sidebar_dot.remove_css_class("streaming");
-                        sidebar_dot.add_css_class("error");
-                        telemetry_pill.set_label(if en { "Offline" } else { "Luring" });
-                    }
                     status_page.set_title(if en {
                         "usbmuxd unreachable"
                     } else {
@@ -3815,12 +3903,6 @@ fn attach_scan_updates(
                 }
                 Ok((devices, _)) if devices.is_empty() => {
                     wizard_hub.update_devices(Vec::new());
-                    if !mirror_active.get() {
-                        sidebar_dot.remove_css_class("online");
-                        sidebar_dot.remove_css_class("streaming");
-                        sidebar_dot.remove_css_class("error");
-                        telemetry_pill.set_label(if en { "Ready" } else { "Siap" });
-                    }
                     status_page.set_title(if en {
                         "Connect your iPhone"
                     } else {
@@ -3860,24 +3942,6 @@ fn attach_scan_updates(
                     if selected_udid.borrow().is_empty() {
                         if let Some(first_paired) = devices.iter().find(|d| d.paired) {
                             *selected_udid.borrow_mut() = first_paired.udid.clone();
-                        }
-                    }
-                    if let Some(primary) = devices.iter().find(|d| d.paired).or_else(|| devices.first()) {
-                        if !mirror_active.get() {
-                            sidebar_dot.remove_css_class("error");
-                            sidebar_dot.remove_css_class("streaming");
-                            if primary.paired {
-                                sidebar_dot.add_css_class("online");
-                                let dev_name = if primary.name.trim().is_empty() {
-                                    primary.connection
-                                } else {
-                                    primary.name.as_str()
-                                };
-                                telemetry_pill.set_label(&format!("{dev_name} · {}", primary.connection));
-                            } else {
-                                sidebar_dot.remove_css_class("online");
-                                telemetry_pill.set_label("Unpaired");
-                            }
                         }
                     }
                     for device in &devices {
@@ -4203,24 +4267,25 @@ fn attach_mirror_updates(
     anti_blank_label: gtk::Label,
     quick_nav_box: gtk::Box,
     hardware_buttons: Vec<gtk::Button>,
+    wake_lock_switch: gtk::Switch,
+    mute_switch: gtk::Switch,
     stealth_quick_switch: gtk::Switch,
     message: gtk::Label,
     mirror_status: gtk::Label,
-    telemetry_pill: gtk::Label,
-    sidebar_dot: gtk::Box,
     stop_button: gtk::Button,
-    refresh_button: gtk::Button,
     more_controls_section: gtk::Box,
     restart_button: gtk::Button,
     views: gtk::Stack,
-    pathbar_box: gtk::Box,
     mirror_active_flag: Rc<Cell<bool>>,
     mirror_active_shared: Arc<AtomicBool>,
     frame_geometry: Arc<Mutex<FrameGeometry>>,
     app_settings: Rc<RefCell<LinuxSettings>>,
     display_rotation_deg: Rc<Cell<u16>>,
     airplay_native_landscape: Arc<AtomicBool>,
+    suppress_wake_lock_signal: Rc<Cell<bool>>,
+    suppress_mute_signal: Rc<Cell<bool>>,
     suppress_stealth_signal: Rc<Cell<bool>>,
+    pending_auto_stealth_sync: Arc<AtomicI8>,
     suppress_landscape_signal: Rc<Cell<bool>>,
     landscape_btn: gtk::ToggleButton,
     input_router: Arc<native_input::NativeInputRouter>,
@@ -4234,16 +4299,11 @@ fn attach_mirror_updates(
     let mut running_since_without_frame: Option<Instant> = None;
     let mut preserve_error_message = false;
     let mut last_backend_status_refresh = Instant::now();
-    let mut fps_window_start = Instant::now();
-    let mut fps_frames = 0u32;
-    let mut last_fps = 0u32;
-    let mut prev_telemetry: Option<(u32, bool)> = None;
     let mut auto_bt_triggered = false;
     let mut auto_connect_started = false;
     let mut auto_connect_cancel: Option<Arc<AtomicBool>> = None;
     let mut last_applied_win_size: Option<(i32, i32)> = None;
     let mut last_synced_stage_aspect: Option<f64> = None;
-    let pending_auto_stealth_sync = Arc::new(AtomicI8::new(-1));
     let pending_auto_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let wake_for_pump = mirror_ui_wake.clone();
     let mirror_active_watch = mirror_active_flag.clone();
@@ -4299,7 +4359,6 @@ fn attach_mirror_updates(
                     pending_auto_stealth_sync.store(-1, Ordering::SeqCst);
                     mirror_active = true;
                     first_frame_seen = false;
-                    prev_telemetry = None;
                     auto_bt_triggered = false;
                     airplay_native_landscape.store(false, Ordering::SeqCst);
                     if inhibit_cookie.get().is_none() {
@@ -4331,9 +4390,7 @@ fn attach_mirror_updates(
                     let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(true);
                     stop_button.set_visible(on_mirror);
-                    refresh_button.set_visible(false);
                     more_controls_section.set_visible(true);
-                    pathbar_box.set_visible(false);
                     restart_button.set_sensitive(true);
                     discovery_box.set_visible(false);
                     let startup_aspect = {
@@ -4358,15 +4415,13 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(true);
                     }
+                    wake_lock_switch.set_sensitive(true);
+                    mute_switch.set_sensitive(true);
                     stealth_quick_switch.set_sensitive(true);
                     let short = udid.chars().take(8).collect::<String>();
                     conn_title.set_label(&format!("Connecting to {short}"));
                     conn_detail.set_label("Waiting for secure device handshake...");
                     conn_progress.set_fraction(0.15);
-                    sidebar_dot.remove_css_class("online");
-                    sidebar_dot.remove_css_class("error");
-                    sidebar_dot.add_css_class("streaming");
-                    telemetry_pill.set_label("Connecting");
                     mirror_status.set_label("Starting mirror session...");
                 }
                 MirrorUpdate::Stopped => {
@@ -4387,8 +4442,6 @@ fn attach_mirror_updates(
                     if let Some(cookie) = inhibit_cookie.take() {
                         app.uninhibit(cookie);
                     }
-                    last_fps = 0;
-                    fps_frames = 0;
                     session_started_at = None;
                     running_since_without_frame = None;
                     last_synced_stage_aspect = None;
@@ -4406,12 +4459,9 @@ fn attach_mirror_updates(
                     first_frame_for_pump.set(false);
                     let _ = scan_commands.send(ScanCommand::Refresh);
                     preserve_error_message = false;
-                    let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(false);
                     stop_button.set_visible(false);
-                    refresh_button.set_visible(on_mirror);
                     more_controls_section.set_visible(false);
-                    pathbar_box.set_visible(on_mirror);
                     restart_button.set_sensitive(false);
                     stage_aspect.set_visible(false);
                     stage_aspect.set_ratio(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO as f32);
@@ -4429,6 +4479,14 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(false);
                     }
+                    wake_lock_switch.set_sensitive(false);
+                    suppress_wake_lock_signal.set(true);
+                    wake_lock_switch.set_active(false);
+                    suppress_wake_lock_signal.set(false);
+                    mute_switch.set_sensitive(false);
+                    suppress_mute_signal.set(true);
+                    mute_switch.set_active(false);
+                    suppress_mute_signal.set(false);
                     stealth_quick_switch.set_sensitive(false);
                     suppress_stealth_signal.set(true);
                     stealth_quick_switch.set_active(false);
@@ -4437,9 +4495,6 @@ fn attach_mirror_updates(
                     if let Ok(mut f) = latest_frame.lock() {
                         *f = None;
                     }
-                    sidebar_dot.remove_css_class("streaming");
-                    sidebar_dot.remove_css_class("error");
-                    telemetry_pill.set_label("Ready");
                     mirror_status.set_label("Mirroring stopped.");
                     message.set_label("Mirroring stopped.");
                 }
@@ -4486,12 +4541,9 @@ fn attach_mirror_updates(
                     mirror_active_shared.store(false, Ordering::Release);
                     first_frame_for_pump.set(false);
                     preserve_error_message = false;
-                    let on_mirror = views.visible_child_name().as_deref() != Some("settings");
                     stop_button.set_sensitive(false);
                     stop_button.set_visible(false);
-                    refresh_button.set_visible(on_mirror);
                     more_controls_section.set_visible(false);
-                    pathbar_box.set_visible(on_mirror);
                     stage_aspect.set_visible(false);
                     stage_aspect.set_ratio(gnome51_ui::DEFAULT_IPHONE_ASPECT_RATIO as f32);
                     sync_window_to_stage(
@@ -4507,6 +4559,14 @@ fn attach_mirror_updates(
                     for btn in &hardware_buttons {
                         btn.set_sensitive(false);
                     }
+                    wake_lock_switch.set_sensitive(false);
+                    suppress_wake_lock_signal.set(true);
+                    wake_lock_switch.set_active(false);
+                    suppress_wake_lock_signal.set(false);
+                    mute_switch.set_sensitive(false);
+                    suppress_mute_signal.set(true);
+                    mute_switch.set_active(false);
+                    suppress_mute_signal.set(false);
                     stealth_quick_switch.set_sensitive(false);
                     suppress_stealth_signal.set(true);
                     stealth_quick_switch.set_active(false);
@@ -4515,10 +4575,6 @@ fn attach_mirror_updates(
                     if let Ok(mut f) = latest_frame.lock() {
                         *f = None;
                     }
-                    sidebar_dot.remove_css_class("streaming");
-                    sidebar_dot.remove_css_class("online");
-                    sidebar_dot.add_css_class("error");
-                    telemetry_pill.set_label("Error");
                     mirror_status.set_label(&error);
                     message.set_label(&error);
                     wizard_hub.notify_wifi_setup_result(false, error);
@@ -4708,12 +4764,6 @@ fn attach_mirror_updates(
                 connecting_card.set_visible(false);
                 anti_blank_banner.set_visible(false);
             }
-            fps_frames = fps_frames.saturating_add(1);
-            if fps_window_start.elapsed() >= Duration::from_secs(1) {
-                last_fps = fps_frames;
-                fps_frames = 0;
-                fps_window_start = Instant::now();
-            }
 
             let native_land = mirror::is_airplay_active() && frame.width > frame.height;
             let prev_native_land = airplay_native_landscape.swap(native_land, Ordering::SeqCst);
@@ -4781,16 +4831,6 @@ fn attach_mirror_updates(
                     );
                 }
             }
-            let is_ap = mirror::is_airplay_active();
-            if prev_telemetry != Some((last_fps, is_ap)) {
-                prev_telemetry = Some((last_fps, is_ap));
-                if is_ap {
-                    telemetry_pill.set_label(&format!("{last_fps} FPS · AirPlay"));
-                } else {
-                    telemetry_pill.set_label(&format!("{last_fps} FPS · HID"));
-                }
-            }
-
             if let (Ok(width), Ok(height)) =
                 (i32::try_from(rendered.width), i32::try_from(rendered.height))
             {
@@ -5429,7 +5469,8 @@ fn perform_device_action(action: &str) -> Result<bool, String> {
                 Err("Could not lock iPhone through active HID session.".to_string())
             }
         }
-        "home" | "wake" | "volume-down" | "volume-up" | "mute" | "brightness-down"
+        "wake" => iphone_link_apple::hid::wake_iphone_screen(),
+        "home" | "volume-down" | "volume-up" | "mute" | "brightness-down"
         | "brightness-up" | "keyboard-toggle" => {
             iphone_link_apple::hid::dispatch_physical_button_name(action, "press")
         }
@@ -6242,5 +6283,46 @@ mod tests {
         assert!(g1 < g2 && g2 < g3);
         let msg = set_iphone_stealth_dim_serialized(false, 4, g1).unwrap();
         assert_eq!(msg, "Superseded by newer Stealth Dim toggle.");
+    }
+
+    #[test]
+    fn wake_lock_op_gen_supersedes_stale_toggles_and_checks_hid() {
+        let g1 = next_wake_lock_op_gen();
+        let g2 = next_wake_lock_op_gen();
+        assert!(g1 < g2);
+        let (msg, restored) = set_iphone_wake_or_lock_serialized(true, g1).unwrap();
+        assert_eq!(msg, "Superseded by newer Wake / Lock toggle.");
+        assert!(!restored);
+        assert!(set_iphone_wake_or_lock_serialized(true, g2).is_err());
+        assert!(set_iphone_mute_serialized(true).is_err());
+    }
+
+    #[test]
+    fn hid_lock_tap_duration_and_home_combo_bezel_coordinates() {
+        use iphone_link_apple::hid::{IndigoButton, LOCK_HOLD_DURATION_MS, resolve_named_button};
+        use iphone_link_apple::physical_stream::{
+            build_home_combo_swipe_steps, clamp_power_lock_hold_ms,
+        };
+
+        assert_eq!(LOCK_HOLD_DURATION_MS, 90);
+        assert_eq!(clamp_power_lock_hold_ms(10), 60);
+        assert_eq!(clamp_power_lock_hold_ms(90), 90);
+        assert_eq!(clamp_power_lock_hold_ms(500), 140);
+
+        let (_, _, lock_hold) = resolve_named_button("lock").unwrap();
+        assert_eq!(lock_hold, 90);
+        assert_eq!(IndigoButton::from_name("lock").unwrap().1, 90);
+        assert_eq!(resolve_named_button("wake").unwrap().2, 50);
+        assert_eq!(resolve_named_button("mute").unwrap().2, 50);
+
+        let portrait = build_home_combo_swipe_steps(0);
+        assert_eq!(portrait[0], (false, 32768, 32768, 8));
+        assert_eq!(portrait[1], (true, 32768, 65535, 16));
+        assert_eq!(portrait[7], (true, 32768, 18000, 8));
+        assert_eq!(portrait[8], (false, 32768, 18000, 0));
+
+        let landscape = build_home_combo_swipe_steps(90);
+        assert_ne!(landscape[1], portrait[1]);
+        assert_eq!(landscape[1].3, 16);
     }
 }

@@ -124,6 +124,31 @@ window.gnome51-window .gnome51-pathbar toggle:checked {
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
+window.gnome51-window .gnome51-transport-tabs {
+    background-color: color-mix(in srgb, var(--window-fg-color, @window_fg_color) 7%, transparent);
+    border-radius: 12px;
+    padding: 4px;
+}
+
+window.gnome51-window .gnome51-transport-tabs .gnome51-pathbar {
+    background-color: transparent;
+    padding: 0;
+    border-radius: 9px;
+}
+
+window.gnome51-window .gnome51-transport-tabs .gnome51-pathbar toggle {
+    min-height: 32px;
+    border-radius: 9px;
+    font-size: 13px;
+}
+
+window.gnome51-window .gnome51-tab-refresh {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 9px;
+}
+
 .gnome51-stage {
     background-color: transparent;
     border-radius: 28px;
@@ -160,6 +185,20 @@ window.gnome51-window .gnome51-pathbar toggle:checked {
 .gnome51-pill-chip {
     font-size: 12px;
     font-weight: 600;
+}
+
+popover button.gnome51-menu-btn {
+    padding: 6px 12px;
+    min-height: 30px;
+    margin: 0;
+    border-radius: 7px;
+    font-weight: 400;
+}
+
+popover .gnome51-menu-toggle {
+    padding: 4px 10px 4px 12px;
+    min-height: 30px;
+    margin: 0;
 }
 "#;
 
@@ -609,27 +648,20 @@ pub fn build_action_strip_row(widgets: &[&gtk::Widget], max_per_line: u32) -> ad
 }
 
 /// Presents native Libadwaita 1.5+ `adw::AboutDialog`.
-pub fn present_about_dialog(
-    parent: &adw::ApplicationWindow,
-    version: &str,
-    website: &str,
-    lang_en: bool,
-) {
-    let comments = if lang_en {
-        "Native GNOME port of iPhone Link: USB & Wi-Fi iOS screen mirroring, HID control, AirPlay audio, offline OCR & QR scanner."
-    } else {
-        "Port native GNOME untuk iPhone Link: mirroring iOS USB & Wi-Fi, kontrol HID, audio AirPlay, OCR offline & pemindai QR."
-    };
+pub fn present_about_dialog(parent: &adw::ApplicationWindow, version: &str, website: &str) {
+    let clean_repo = website.trim_end_matches('/');
     let dialog = adw::AboutDialog::builder()
-        .application_name("iPhone Link")
+        .application_name("iPhone Link GTK")
         .application_icon("io.github.kelvindaniyar.iphone-link")
-        .developer_name("kelvindaniyar")
+        .developer_name("kelvindaniyar and widifirmaan")
         .version(version)
-        .website(website)
-        .issue_url(&format!("{website}/issues"))
+        .website(clean_repo)
+        .issue_url(&format!("{clean_repo}/issues"))
         .license_type(gtk::License::Gpl30)
-        .developers(["kelvindaniyar"])
-        .comments(comments)
+        .developers([
+            "kelvindaniyar https://github.com/kelvindaniyar/iphone-link",
+            "widifirmaan https://widifirmaan.web.id",
+        ])
         .build();
     dialog.present(Some(parent));
 }
@@ -780,6 +812,10 @@ mod tests {
             ".gnome51-content-pane",
             ".gnome51-sidebar-scroll",
             ".gnome51-pathbar",
+            ".gnome51-transport-tabs",
+            ".gnome51-tab-refresh",
+            ".gnome51-menu-btn",
+            ".gnome51-menu-toggle",
             ".gnome51-stage",
             ".gnome51-hw-pill",
             ".gnome51-stage-icon",
